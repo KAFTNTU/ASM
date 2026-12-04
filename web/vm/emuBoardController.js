@@ -1,6 +1,18 @@
-import { Emu8051Wasm, parseIntelHex } from "./emu8051Wasm.js?v=mvoawuqj";
-import { SFR, ST841_MAP } from "./st841Map.js?v=mvoawuqj";
-import { ADUC841_MACHINE_CYCLE_HZ } from "./scopeRecorder.js?v=mvoawuqj";
+import { Emu8051Wasm, parseIntelHex } from "./emu8051Wasm.js";
+import { SFR, ST841_MAP } from "./st841Map.js";
+import { ADUC841_MACHINE_CYCLE_HZ } from "./scopeRecorder.js";
+const PORT_WRITE = {
+    p0: { port: "p0", kind: "write" },
+    p1: { port: "p1", kind: "write" },
+    p2: { port: "p2", kind: "write" },
+    p3: { port: "p3", kind: "write" },
+};
+const PORT_RMW = {
+    p0: { port: "p0", kind: "rmw" },
+    p1: { port: "p1", kind: "rmw" },
+    p2: { port: "p2", kind: "rmw" },
+    p3: { port: "p3", kind: "rmw" },
+};
 export class EmuBoardController {
     constructor(board) {
         this.board = board;
@@ -82,20 +94,35 @@ export class EmuBoardController {
             return 0;
         let executed = 0;
         for (let index = 0; index < instructions; index++) {
-            // Checking every 256 cycles keeps timing overhead negligible while
-            // preventing a high-speed program from freezing input and SVG drawing.
             if ((index & 0xff) === 0 && performance.now() >= deadlineMs)
                 break;
             this.board.setSimulationCycle(this.machineCycles);
+            const pc = this.emu.getPC() & 0xffff;
+            const opcode = this.emu.readCode(pc) & 0xff;
+            const op1 = this.emu.readCode((pc + 1) & 0xffff) & 0xff;
+            const isMovAP0 = opcode === 0xe5 && op1 === SFR.p0;
+            const prePcon = this.emu.getSfr(SFR.pcon) & 0xff;
+            const portAccess = this.decodePortAccess(pc, opcode, op1);
             const shouldTrace = this.traceEnabled && (!this.running || index % EmuBoardController.TRACE_SAMPLE_WHILE_RUN === 0);
-            // Reading PC/opcode crosses the JS/WASM boundary. Only do it when the
-            // Runner trace is actually visible and this cycle is a trace candidate.
-            const pc = shouldTrace ? this.emu.getPC() & 0xffff : 0;
-            const opcode = shouldTrace ? this.emu.readCode(pc) & 0xff : 0;
             this.syncBoardInputsToCpu();
+            // Make MOV A,P0 always sample live keypad value in RX mode.
+            if (isMovAP0) {
+                this.board.applyCpuPortValues(this.portLatches.p0, this.portLatches.p1, this.portLatches.p2, this.portLatches.p3);
+                if (this.board.readBit("P3", 6) === 0) {
+                    const p0Effective = this.board.readPort("P0");
+                    this.emu.setSfr(SFR.p0, p0Effective);
+                    this.preTickEffective.p0 = p0Effective;
+                }
+            }
+            // Real 8051 RMW instructions read the output latch rather than the external pin,
+            // preventing externally pulled-low sibling bits from being corrupted.
+            if (portAccess && portAccess.kind === "rmw") {
+                this.emu.setSfr(portKeyToSfr(portAccess.port), this.portLatches[portAccess.port]);
+            }
             const instructionStarted = this.emu.tick();
             this.machineCycles += 1;
             this.board.setSimulationCycle(this.machineCycles);
+            const instructionExecuted = instructionStarted && (prePcon & 0x03) === 0;
             if (instructionStarted) {
                 this.instructions += 1;
                 if (shouldTrace) {
@@ -108,15 +135,8 @@ export class EmuBoardController {
                         tick: this.instructions,
                     });
                 }
-                // Port latches and board outputs can only change when the CPU actually
-                // starts an instruction. Multi-cycle instructions spend the remaining
-                // ticks only advancing hardware time, so repeating the full board sync
-                // there wastes a large part of the frame budget.
-                this.syncCpuToBoard();
+                this.syncCpuToBoard(instructionExecuted ? portAccess : null, instructionExecuted);
             }
-            // Hardware PWM continues to advance on every machine cycle even while a
-            // multi-cycle CPU instruction is waiting. Keep scope sampling exact, but
-            // avoid the much heavier full board synchronization above.
             this.servicePwmScope();
             executed += 1;
         }
@@ -136,9 +156,6 @@ export class EmuBoardController {
         const frame = (frameTimeMs) => {
             if (!this.running)
                 return;
-            // Drive x1 from elapsed wall time instead of assuming that requestAnimationFrame
-            // is always exactly 60 Hz. Missed/slow frames leave a small debt that a later
-            // frame can catch up, so oscilloscope time no longer drifts after a few seconds.
             const elapsedMs = Math.max(0, Math.min(100, frameTimeMs - this.lastRunFrameMs));
             this.lastRunFrameMs = frameTimeMs;
             const targetCyclesPerSecond = ADUC841_MACHINE_CYCLE_HZ * this.speedMultiplier;
@@ -184,8 +201,6 @@ export class EmuBoardController {
         if (addr === SFR.p3)
             this.portLatches.p3 = v;
         if (isPort) {
-            // Inspector edits are explicit latch writes, even when the new value
-            // happens to equal the externally resolved input level.
             this.board.applyCpuPortValues(this.portLatches.p0, this.portLatches.p1, this.portLatches.p2, this.portLatches.p3);
             this.serviceAudio();
         }
@@ -210,6 +225,14 @@ export class EmuBoardController {
     }
     getSimulationTimeSeconds() {
         return this.machineCycles / ADUC841_MACHINE_CYCLE_HZ;
+    }
+    getAdcReferenceVoltage(mode = "auto") {
+        if (mode === "2.5V")
+            return 2.5;
+        if (mode === "5.0V")
+            return 5.0;
+        const adcon1 = this.emu?.getSfr(ST841_MAP.adc.adcon1) ?? 0;
+        return (adcon1 & 0x40) !== 0 ? 5.0 : 2.5;
     }
     getTrace(limit = 40) {
         const requested = Math.max(1, Math.min(200, limit | 0));
@@ -272,24 +295,82 @@ export class EmuBoardController {
             this.preTickEffective.p0 = this.emu.getSfr(SFR.p0) & 0xff;
         }
     }
-    syncCpuToBoard() {
+    decodePortAccess(pc, opcode, op1) {
+        switch (opcode) {
+            case 0x10:
+            case 0x92:
+            case 0xb2:
+            case 0xc2:
+            case 0xd2: {
+                const port = bitAddressToPortKey(op1);
+                return port ? PORT_RMW[port] : null;
+            }
+            case 0x05:
+            case 0x15:
+            case 0x42:
+            case 0x43:
+            case 0x52:
+            case 0x53:
+            case 0x62:
+            case 0x63:
+            case 0xc5:
+            case 0xd5: {
+                const port = sfrAddressToPortKey(op1);
+                return port ? PORT_RMW[port] : null;
+            }
+            case 0x75:
+            case 0x88:
+            case 0x89:
+            case 0x8a:
+            case 0x8b:
+            case 0x8c:
+            case 0x8d:
+            case 0x8e:
+            case 0x8f:
+            case 0xd0:
+            case 0xf5: {
+                const port = sfrAddressToPortKey(op1);
+                return port ? PORT_WRITE[port] : null;
+            }
+            case 0x85: {
+                if (!this.emu)
+                    return null;
+                const op2 = this.emu.readCode((pc + 2) & 0xffff) & 0xff;
+                const port = sfrAddressToPortKey(op2);
+                return port ? PORT_WRITE[port] : null;
+            }
+            case 0x86:
+            case 0x87: {
+                if (!this.emu)
+                    return null;
+                const bank = (this.emu.getSfr(SFR.psw) >> 3) & 0x03;
+                const targetAddr = this.emu.readIram((opcode & 1) + 8 * bank) & 0xff;
+                const port = sfrAddressToPortKey(targetAddr);
+                return port ? PORT_WRITE[port] : null;
+            }
+            default:
+                return null;
+        }
+    }
+    syncCpuToBoard(executedPortAccess = null, instructionExecuted = false) {
         if (!this.emu)
             return;
-        const afterP0 = this.emu.getSfr(SFR.p0) & 0xff;
-        const afterP1 = this.emu.getSfr(SFR.p1) & 0xff;
-        const afterP2 = this.emu.getSfr(SFR.p2) & 0xff;
-        const afterP3 = this.emu.getSfr(SFR.p3) & 0xff;
-        // If a value still equals the externally resolved level, assume the
-        // instruction did not rewrite that port and retain the previous latch.
-        // A changed value is a CPU port write and becomes the new latch.
-        if (afterP0 !== this.preTickEffective.p0)
-            this.portLatches.p0 = afterP0;
-        if (afterP1 !== this.preTickEffective.p1)
-            this.portLatches.p1 = afterP1;
-        if (afterP2 !== this.preTickEffective.p2)
-            this.portLatches.p2 = afterP2;
-        if (afterP3 !== this.preTickEffective.p3)
-            this.portLatches.p3 = afterP3;
+        const after = {
+            p0: this.emu.getSfr(SFR.p0) & 0xff,
+            p1: this.emu.getSfr(SFR.p1) & 0xff,
+            p2: this.emu.getSfr(SFR.p2) & 0xff,
+            p3: this.emu.getSfr(SFR.p3) & 0xff,
+        };
+        if (instructionExecuted) {
+            for (const name of ["p0", "p1", "p2", "p3"]) {
+                if (executedPortAccess && executedPortAccess.port === name) {
+                    this.portLatches[name] = after[name];
+                }
+                else if (after[name] !== this.preTickEffective[name]) {
+                    this.portLatches[name] = after[name];
+                }
+            }
+        }
         this.emu.setSfr(SFR.p0, this.portLatches.p0);
         this.emu.setSfr(SFR.p1, this.portLatches.p1);
         this.emu.setSfr(SFR.p2, this.portLatches.p2);
@@ -300,10 +381,11 @@ export class EmuBoardController {
     serviceAdc() {
         if (!this.emu)
             return;
+        const adcon1 = this.emu.getSfr(ST841_MAP.adc.adcon1) & 0xff;
         const adcon2 = this.emu.getSfr(ST841_MAP.adc.adcon2) & 0xff;
         const channel = adcon2 & 0x0f;
         const inputRevision = this.board.getInputRevision();
-        const config = adcon2 & ~(ST841_MAP.adc.sconvMask | ST841_MAP.adc.adciMask);
+        const config = ((adcon1 & 0x40) << 8) | (adcon2 & ~(ST841_MAP.adc.sconvMask | ST841_MAP.adc.adciMask));
         const needsSample = config !== this.lastAdcConfig ||
             inputRevision !== this.lastAdcInputRevision ||
             this.lastAdcLow < 0 ||
@@ -350,7 +432,15 @@ export class EmuBoardController {
         this.emu.setSfr(SFR.th0, (next >> 8) & 0xff);
     }
     readAdcChannel(channel, joystick) {
-        switch (channel & 0x0f) {
+        const ch = channel & 0x0f;
+        const external = this.board.getExternalAdcChannel(ch);
+        if (external != null) {
+            const vref = this.getAdcReferenceVoltage(external.vrefMode);
+            if (!Number.isFinite(external.voltage) || vref <= 0)
+                return 0;
+            return Math.max(0, Math.min(4095, Math.round((external.voltage / vref) * 4095)));
+        }
+        switch (ch) {
             case ST841_MAP.adc.xChannel:
                 return mapJoystickToLabLevel(selectLabJoystickAxis(joystick.x, joystick.y));
             case ST841_MAP.adc.yChannel:
@@ -481,15 +571,40 @@ export class EmuBoardController {
 EmuBoardController.TIMER0_ACCEL = 6;
 EmuBoardController.TRACE_SAMPLE_WHILE_RUN = 64;
 EmuBoardController.TRACE_CAPACITY = 400;
-// Keep the browser responsive: the emulator may use only a small part of
-// one animation frame and continues its remaining work on the next frame.
-// Keep each animation-frame slice below the usual 16.7 ms frame interval,
-// but give the MCU enough CPU time to sustain its real 921.6 kHz cycle rate.
 EmuBoardController.RUN_FRAME_BUDGET_MS = 12;
+function sfrAddressToPortKey(addr) {
+    switch (addr & 0xff) {
+        case SFR.p0:
+            return "p0";
+        case SFR.p1:
+            return "p1";
+        case SFR.p2:
+            return "p2";
+        case SFR.p3:
+            return "p3";
+        default:
+            return null;
+    }
+}
+function bitAddressToPortKey(bitAddr) {
+    const addr = bitAddr & 0xff;
+    if (addr < 0x80)
+        return null;
+    return sfrAddressToPortKey(addr & 0xf8);
+}
+function portKeyToSfr(port) {
+    switch (port) {
+        case "p0":
+            return SFR.p0;
+        case "p1":
+            return SFR.p1;
+        case "p2":
+            return SFR.p2;
+        case "p3":
+            return SFR.p3;
+    }
+}
 function mapJoystickToLabLevel(value) {
-    // Lab 6 snippets compare THx against sparse values:
-    // 01,03,05,07,09,0B,0C,0E,0F.
-    // Map joystick to these stable buckets so indicator logic reacts reliably.
     const levels = [0x01, 0x03, 0x05, 0x07, 0x09, 0x0b, 0x0c, 0x0e, 0x0f];
     const clamped = Math.max(0, Math.min(4095, value | 0));
     const idx = Math.round((clamped / 4095) * (levels.length - 1));
@@ -498,10 +613,6 @@ function mapJoystickToLabLevel(value) {
 function selectLabJoystickAxis(primary, alternate) {
     const primaryOffset = Math.abs((primary | 0) - 2048);
     const alternateOffset = Math.abs((alternate | 0) - 2048);
-    // Many course snippets hard-code ADC6 or ADC7, but users may move the stick
-    // mostly along the other axis. If the requested axis is near center while the
-    // other one is clearly displaced, mirror the dominant movement so both styles
-    // of methodology code remain responsive in the simulator.
     if (primaryOffset < 280 && alternateOffset > 420) {
         return alternate;
     }

@@ -706,16 +706,17 @@ export function renderStand(params: { board: Board }): HTMLElement {
     // Do not accumulate high-frequency scope samples until the user opens it.
     board.scope.setRecordingEnabled(false);
     windowCard.appendChild(motorPanel.element);
-    const logicEditor = createLogicEditor({ board });
+    const logicEditor = createLogicEditor({
+        board,
+        getAdcReferenceVoltage: (mode) => cpu.getAdcReferenceVoltage(mode),
+    });
     windowCard.appendChild(logicEditor.element);
     const relocalizePanels = () => window.queueMicrotask(() => {
         localizeStaticSubtree(motorPanel.element, uiLanguage);
         localizeStaticSubtree(motorPanel.scopeElement, uiLanguage);
-        localizeStaticSubtree(logicEditor.element, uiLanguage);
     });
     motorPanel.element.addEventListener("click", relocalizePanels);
     motorPanel.scopeElement.addEventListener("click", relocalizePanels);
-    logicEditor.element.addEventListener("click", relocalizePanels);
     const mainRow = el("div", { class: "mainRow" });
     const boardPane = el("section", { class: "boardPane" });
     const editorPane = el("section", { class: "editorPane" });
@@ -1870,7 +1871,9 @@ export function renderStand(params: { board: Board }): HTMLElement {
             await cpu.loadHex(currentHex);
             programLoaded = true;
         }
+        logicEditor.syncNow();
         cpu.step(1);
+        logicEditor.syncNow();
         isRunning = false;
         syncRunButton();
         updateRuntimeBar();
@@ -2856,7 +2859,6 @@ export function renderStand(params: { board: Board }): HTMLElement {
         motorHint.textContent = t("stepperMotor");
         localizeStaticSubtree(motorPanel.element, uiLanguage);
         localizeStaticSubtree(motorPanel.scopeElement, uiLanguage);
-        localizeStaticSubtree(logicEditor.element, uiLanguage);
         syncRunButton();
         syncThemeButton();
         syncFullscreenButton();

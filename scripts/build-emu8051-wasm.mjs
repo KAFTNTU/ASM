@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, existsSync } from "node:fs";
+import { mkdirSync, existsSync, renameSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -7,7 +7,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const root = path.resolve(__dirname, "..");
 
-const clang = path.join(root, "tools", "wasi-sdk", "bin", "clang.exe");
+const sdkRoot = process.env.WASI_SDK_PATH || path.join(root, "tools", "wasi-sdk");
+const clang = path.join(sdkRoot, "bin", "clang.exe");
 const outDir = path.join(root, "public");
 const outWasm = path.join(outDir, "emu8051.wasm");
 
@@ -32,7 +33,8 @@ const args = [
   opcodes,
   disasm,
   "-O2",
-  "--target=wasm32-unknown-wasip1",
+  "--target=wasm32-wasi",
+  "-mexec-model=reactor",
   "-Wl,--no-entry",
   "-Wl,--strip-all",
   "-Wl,--export-memory",
@@ -46,10 +48,11 @@ const args = [
   "-Wl,--export=emu_write_code",
   "-Wl,--export=emu_read_code",
   "-o",
-  outWasm,
+  `${outWasm}.tmp`,
 ];
 
 const res = spawnSync(clang, args, { cwd: root, stdio: "inherit" });
 if (res.status !== 0) process.exit(res.status ?? 1);
+renameSync(`${outWasm}.tmp`, outWasm);
 
 console.log(`OK: ${outWasm}`);

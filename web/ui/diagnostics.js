@@ -1,4 +1,4 @@
-import { parseIntelHex } from "../vm/emu8051Wasm.js?v=mvoawuqj";
+import { parseIntelHex } from "../vm/emu8051Wasm.js";
 export function analyzeSource(mode, code) {
     switch (mode) {
         case "asm":

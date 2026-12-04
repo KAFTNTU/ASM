@@ -33,7 +33,7 @@ export class Emu8051Wasm {
       new PreopenDirectory("/", new Map()),
     ]);
 
-    const wasmUrl = "/emu8051.wasm";
+    const wasmUrl = new URL("./emu8051.wasm", document.baseURI).href;
     const resp = await fetch(wasmUrl);
     if (!resp.ok) throw new Error(`Failed to fetch ${wasmUrl}: ${resp.status}`);
     const wasmBytes = await resp.arrayBuffer();

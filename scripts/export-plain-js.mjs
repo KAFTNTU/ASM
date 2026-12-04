@@ -51,7 +51,7 @@ console.log(`Exported plain JS app to ${outDir}`);
 function patchJs(relPath, code) {
   let patched = code.replace(
     /from\s+["'](\.\.?\/[^"']+)["']/g,
-    (_match, specifier) => `from "${appendJsExtension(specifier)}?v=${buildVersion}"`,
+    (_match, specifier) => `from "${appendJsExtension(specifier)}"`,
   );
 
   if (relPath === join("vm", "emu8051Wasm.ts")) {
@@ -60,7 +60,7 @@ function patchJs(relPath, code) {
       'from "https://cdn.jsdelivr.net/npm/@bjorn3/browser_wasi_shim@0.4.2/+esm";',
     );
     patched = patched.replace(
-      'const wasmUrl = "/emu8051.wasm";',
+      'const wasmUrl = new URL("./emu8051.wasm", document.baseURI).href;',
       'const wasmUrl = new URL("../../public/emu8051.wasm", import.meta.url).href;',
     );
   }

@@ -1,4 +1,4 @@
-import { ADUC841_SFR } from "../mcu/aduc841.js?v=mvoawuqj";
+import { ADUC841_SFR } from "../mcu/aduc841.js";
 // Map of canonical SFR names for 0x80..0xFF
 const SFR_NAMES = {
     0x80: "P0",

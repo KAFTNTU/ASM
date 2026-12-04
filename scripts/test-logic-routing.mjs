@@ -37,6 +37,6 @@ eq(savedWire.bendPoints.length, 2, 'wire bend points survive JSON cloning');
 eq(evaluateCircuit(saved, saved.rootCircuitId).pinValues.get(`${target.id}:in`), 1, 'routing metadata does not change circuit evaluation');
 
 savedWire.bendPoints = [{ x: Number.NaN, y: 80 }];
-ok(validateProject(saved).some((error) => error.includes('координати маршруту')), 'invalid bend-point coordinates are rejected');
+ok(validateProject(saved).some((error) => error.includes('координату точки згину') || error.includes('координати маршруту')), 'invalid bend-point coordinates are rejected');
 
 console.log(`Logic-wire routing tests: PASS (${assertions} assertions)`);

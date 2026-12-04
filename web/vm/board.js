@@ -1,6 +1,7 @@
-import { PeripheralBus } from "./peripheralBus.js?v=mvoawuqj";
-import { ScopeRecorder } from "./scopeRecorder.js?v=mvoawuqj";
-import { ST841_MAP } from "./st841Map.js?v=mvoawuqj";
+import { PeripheralBus } from "./peripheralBus.js";
+import { ScopeRecorder } from "./scopeRecorder.js";
+import { ST841_MAP } from "./st841Map.js";
+const PORT_NAMES = ["P0", "P1", "P2", "P3"];
 export class Board {
     constructor() {
         this.bus = new PeripheralBus();
@@ -15,6 +16,10 @@ export class Board {
         // A set mask bit means that an external circuit is actively driving that pin.
         this.externalDriveMask = { P0: 0, P1: 0, P2: 0, P3: 0 };
         this.externalDriveValue = { P0: 0, P1: 0, P2: 0, P3: 0 };
+        // Optional external analog voltages connected to ADuC841 AIN0..AIN7.
+        this.externalAdcChannels = new Map();
+        this.lastCapturedAdcVoltage = new Map();
+        this.resetListeners = new Set();
         this.abortSignal = null;
         this.extraDevices = {};
         this.joystick = { x: 2048, y: 2048 };
@@ -25,6 +30,12 @@ export class Board {
         };
         this.inputRevision = 0;
         this.visualRevision = 0;
+    }
+    onReset(listener) {
+        this.resetListeners.add(listener);
+        return () => {
+            this.resetListeners.delete(listener);
+        };
     }
     reset() {
         this.scope.reset();
@@ -50,6 +61,16 @@ export class Board {
         this.scope.captureAnalog("joystick", (this.joystick.x / 4095) * 5);
         this.scope.captureDigital("motor", 0);
         this.scope.captureAnalog("audio", 0);
+        this.externalAdcChannels.clear();
+        this.lastCapturedAdcVoltage.clear();
+        for (const listener of Array.from(this.resetListeners)) {
+            try {
+                listener();
+            }
+            catch {
+                // Keep board reset resilient even if an external listener throws.
+            }
+        }
     }
     setSimulationCycle(cycle) {
         this.scope.setCycle(cycle);
@@ -78,9 +99,11 @@ export class Board {
         const previous = this.ports[name] & 0xff;
         if (previous === v)
             return;
+        const effectivePrevious = this.applyExternalDrive(name, previous);
+        const effectiveNext = this.applyExternalDrive(name, v);
         this.ports[name] = v;
         this.visualRevision += 1;
-        this.captureChangedPortBits(name, previous, v);
+        this.captureChangedPortBits(name, effectivePrevious, effectiveNext);
         if (name === "P2") {
             // ST841 latch write: P2 transition ADR -> 0 in TX mode.
             if (previous !== 0x00 && v === 0x00 && this.readBit("P3", 6) === 1) {
@@ -106,11 +129,13 @@ export class Board {
         return (v ? 1 : 0);
     }
     setExternalDigitalDrive(name, bit, value) {
-        if (bit < 0 || bit > 7)
+        if (!Number.isInteger(bit) || bit < 0 || bit > 7)
             return;
+        const before = this.readBit(name, bit);
         const mask = 1 << bit;
         if (value == null) {
             this.externalDriveMask[name] &= ~mask;
+            this.externalDriveValue[name] &= ~mask;
         }
         else {
             this.externalDriveMask[name] |= mask;
@@ -120,13 +145,145 @@ export class Board {
                 this.externalDriveValue[name] &= ~mask;
         }
         this.inputRevision += 1;
-        this.captureEffectivePortBit(name, bit);
+        const after = this.readBit(name, bit);
+        if (after !== before) {
+            this.visualRevision += 1;
+            this.captureEffectivePortBit(name, bit);
+            if (name === "P3" && bit === 6) {
+                this.refreshScopeDerivedSignals();
+            }
+        }
     }
     getExternalDigitalDrive(name, bit) {
+        if (!Number.isInteger(bit) || bit < 0 || bit > 7)
+            return null;
         const mask = 1 << bit;
         if ((this.externalDriveMask[name] & mask) === 0)
             return null;
         return (this.externalDriveValue[name] & mask) !== 0 ? 1 : 0;
+    }
+    setExternalDigitalDrives(drives) {
+        const before = {
+            P0: this.readPort("P0"),
+            P1: this.readPort("P1"),
+            P2: this.readPort("P2"),
+            P3: this.readPort("P3"),
+        };
+        const nextMask = { P0: 0, P1: 0, P2: 0, P3: 0 };
+        const nextValue = { P0: 0, P1: 0, P2: 0, P3: 0 };
+        for (const drive of drives) {
+            if (!drive || !(drive.port in nextMask))
+                continue;
+            if (!Number.isInteger(drive.bit) || drive.bit < 0 || drive.bit > 7)
+                continue;
+            const mask = 1 << drive.bit;
+            nextMask[drive.port] |= mask;
+            if (drive.value)
+                nextValue[drive.port] |= mask;
+            else
+                nextValue[drive.port] &= ~mask;
+        }
+        const maskChanged = nextMask.P0 !== this.externalDriveMask.P0 ||
+            nextMask.P1 !== this.externalDriveMask.P1 ||
+            nextMask.P2 !== this.externalDriveMask.P2 ||
+            nextMask.P3 !== this.externalDriveMask.P3 ||
+            nextValue.P0 !== this.externalDriveValue.P0 ||
+            nextValue.P1 !== this.externalDriveValue.P1 ||
+            nextValue.P2 !== this.externalDriveValue.P2 ||
+            nextValue.P3 !== this.externalDriveValue.P3;
+        this.externalDriveMask = nextMask;
+        this.externalDriveValue = nextValue;
+        if (maskChanged) {
+            this.inputRevision += 1;
+        }
+        for (const name of PORT_NAMES) {
+            const after = this.readPort(name);
+            const changed = (before[name] ^ after) & 0xff;
+            if (changed === 0)
+                continue;
+            this.visualRevision += 1;
+            for (let bit = 0; bit < 8; bit += 1) {
+                if (((changed >>> bit) & 1) === 0)
+                    continue;
+                this.captureEffectivePortBit(name, bit);
+            }
+            if (name === "P3" && ((changed >>> 6) & 1) !== 0) {
+                this.refreshScopeDerivedSignals();
+            }
+        }
+        return this.getAllPortContentions();
+    }
+    getPortContention(name, bit) {
+        if (!Number.isInteger(bit) || bit < 0 || bit > 7)
+            return null;
+        const mask = 1 << bit;
+        if ((this.externalDriveMask[name] & mask) === 0)
+            return null;
+        const externalDrive = (this.externalDriveValue[name] & mask) !== 0 ? 1 : 0;
+        const mcuLatch = ((this.ports[name] >>> bit) & 1) !== 0 ? 1 : 0;
+        if (externalDrive === 1 && mcuLatch === 0) {
+            return { port: name, bit, mcuLatch, externalDrive };
+        }
+        return null;
+    }
+    getAllPortContentions() {
+        const contentions = [];
+        for (const port of PORT_NAMES) {
+            const drivenMask = this.externalDriveMask[port] & 0xff;
+            if (drivenMask === 0)
+                continue;
+            const drivenHigh = drivenMask & (this.externalDriveValue[port] & 0xff);
+            const conflictMask = drivenHigh & (~this.ports[port] & 0xff);
+            if (conflictMask === 0)
+                continue;
+            for (let bit = 0; bit < 8; bit += 1) {
+                if (((conflictMask >>> bit) & 1) === 0)
+                    continue;
+                contentions.push({ port, bit, mcuLatch: 0, externalDrive: 1 });
+            }
+        }
+        return contentions;
+    }
+    setExternalAdcChannel(channel, voltage, vrefMode = "auto") {
+        if (!Number.isInteger(channel) || channel < 0 || channel > 7)
+            return;
+        if (voltage == null || !Number.isFinite(voltage)) {
+            if (this.externalAdcChannels.delete(channel)) {
+                this.inputRevision += 1;
+            }
+            this.lastCapturedAdcVoltage.delete(channel);
+            return;
+        }
+        const previous = this.externalAdcChannels.get(channel);
+        this.externalAdcChannels.set(channel, { voltage, vrefMode });
+        if (!previous || previous.voltage !== voltage || previous.vrefMode !== vrefMode) {
+            this.inputRevision += 1;
+        }
+        const lastCaptured = this.lastCapturedAdcVoltage.get(channel);
+        if (!previous || lastCaptured === undefined || Math.abs(lastCaptured - voltage) > 1e-4) {
+            this.lastCapturedAdcVoltage.set(channel, voltage);
+            this.scope.captureAnalog(`AIN${channel}`, voltage);
+        }
+    }
+    getExternalAdcChannel(channel) {
+        if (!Number.isInteger(channel) || channel < 0 || channel > 7)
+            return null;
+        const entry = this.externalAdcChannels.get(channel);
+        return entry ? { ...entry } : null;
+    }
+    getExternalAdcChannels() {
+        const result = new Map();
+        for (const [channel, entry] of this.externalAdcChannels.entries()) {
+            result.set(channel, { ...entry });
+        }
+        return result;
+    }
+    clearExternalAdcChannels() {
+        if (this.externalAdcChannels.size > 0) {
+            this.inputRevision += 1;
+        }
+        this.externalAdcChannels.clear();
+        this.lastCapturedAdcVoltage.clear();
     }
     writeBit(name, bit, value) {
         const mask = 1 << bit;

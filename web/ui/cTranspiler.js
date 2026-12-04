@@ -1,4 +1,5 @@
-import { ADUC841_BITS, ADUC841_INTERRUPT_VECTORS, ADUC841_SFR } from "../mcu/aduc841.js?v=mvoawuqj";
+import { ADUC841_BITS, ADUC841_INTERRUPT_VECTORS, ADUC841_SFR } from "../mcu/aduc841.js";
+import { createStdlibState, emitStdlibCall, emitStdlibRoutines, internStdlibStringLiteral, isStdlibFunction, parseWholeCall, stdlibCallReturnType, stdlibImplicitCallees, } from "./c51StdLib.js";
 const REGISTER_SET = new Set([...Object.keys(ADUC841_SFR), "a"]);
 const BUILTIN_SBITS = new Map(Object.entries(ADUC841_BITS).map(([name, address]) => [name, formatBuiltinBitOperand(name, address)]));
 const C_SCALAR_TYPE_SOURCE = "(?:_Bool|bool|bit|char|short|int|long|float|double|uint8_t|int8_t|uint16_t|int16_t|uint32_t|int32_t)";
@@ -39,6 +40,7 @@ export function transpileCToAsm(source) {
     const arrays = parseArrays(text, diagnostics);
     const structDefs = parseStructDefs(text, diagnostics);
     const functions = extractFunctions(text, diagnostics);
+    const stdlib = createStdlibState(uncommented, text, new Set(functions.keys()));
     const mainFn = functions.get("main");
     if (!mainFn) {
         diagnostics.push({ level: "error", message: "C: main() body was not found." });
@@ -131,6 +133,7 @@ export function transpileCToAsm(source) {
             labelCounter,
             floatScratchDepth: 0,
             needHelpers,
+            stdlib,
         };
         bindFunctionParams(fn, fnCtx, diagnostics);
         const statements = splitStatements(fn.body);
@@ -182,6 +185,7 @@ export function transpileCToAsm(source) {
         }
     }
     emitted.push(...emitHelperRoutines(needHelpers));
+    emitted.push(...emitStdlibRoutines(stdlib, functions.get("putchar")));
     if (needDelay && !functions.has("delay")) {
         emitted.push("delay:", "mov r3,#25", "d3:", "mov r2,#255", "d2:", "mov r1,#255", "d1:", "djnz r1,d1", "djnz r2,d2", "djnz r3,d3", "ret", "");
     }
@@ -394,12 +398,12 @@ function transpileStatement(statement, lineOffset, ctx) {
                 const bytes = isFloatArray ? byteValues.slice(0, byteLength) : expandElementBytes(values, declaration.size, logicalLength);
                 if (declaration.memorySpace === "xdata") {
                     const baseAddr = allocateXdataBlock(ctx, byteLength, line, `Local XDATA array ${name}`);
-                    ctx.xdataArrays.set(name, { name, baseAddr, length: byteLength, elementSize: declaration.size, elementCount: logicalLength });
+                    ctx.xdataArrays.set(name, { name, baseAddr, length: byteLength, elementSize: declaration.size, elementCount: logicalLength, isConst: declaration.isConst });
                     out.push(...emitXdataConstantBytes(baseAddr, bytes));
                 }
                 else {
                     const baseAddr = allocateBlock(ctx, byteLength, line);
-                    ctx.localArrays.set(name, { name, baseAddr, length: byteLength, elementSize: declaration.size, elementCount: logicalLength });
+                    ctx.localArrays.set(name, { name, baseAddr, length: byteLength, elementSize: declaration.size, elementCount: logicalLength, isConst: declaration.isConst });
                     for (let i = 0; i < byteLength; i++)
                         out.push(`mov ${toAsmByte(baseAddr + i)},#${toAsmByte8(bytes[i] ?? 0)}`);
                 }
@@ -616,6 +620,9 @@ function transpileStatement(statement, lineOffset, ctx) {
     if (/^return\s*;?$/i.test(raw)) {
         return { code: [`ljmp ${ctx.returnLabel}`], needDelay: false, needWrite: false };
     }
+    const stdlibStatement = emitStdlibStatement(rawNoSemi, ctx, line);
+    if (stdlibStatement)
+        return { code: stdlibStatement, needDelay: false, needWrite: false };
     const functionCall = /^([A-Za-z_]\w*)\s*\(([\s\S]*)\)\s*;?$/.exec(raw);
     if (functionCall) {
         const callee = functionCall[1].toLowerCase();
@@ -943,7 +950,7 @@ function preprocessC(source, diagnostics) {
         if (directiveName === "include") {
             const include = /^(?:<([^>]+)>|"([^"]+)")$/.exec(tail);
             const header = (include?.[1] ?? include?.[2] ?? "").trim().toLowerCase();
-            const builtins = new Set(["aduc841.h", "intrins.h", "stdint.h", "stdbool.h"]);
+            const builtins = new Set(["aduc841.h", "intrins.h", "stdint.h", "stdbool.h", "string.h", "stdlib.h", "stdio.h"]);
             if (!include) {
                 diagnostics.push({ level: "error", line: index + 1, message: "#include expects <header.h> or \"header.h\"." });
             }
@@ -951,7 +958,7 @@ function preprocessC(source, diagnostics) {
                 diagnostics.push({
                     level: "error",
                     line: index + 1,
-                    message: `Header ${include[0]} is unavailable; built-ins are ADUC841.H, intrins.h, stdint.h and stdbool.h.`,
+                    message: `Header ${include[0]} is unavailable; built-ins are ADUC841.H, intrins.h, stdint.h, stdbool.h, string.h, stdlib.h and stdio.h.`,
                 });
             }
             kept.push("");
@@ -2036,7 +2043,7 @@ function parseGlobalScalars(source, functions, codeArrays, structDefs, nextVarAd
                 const bytes = isFloatArray ? initialBytes.slice(0, total) : expandElementBytes(initialValues, declaration.size, length);
                 if (declaration.memorySpace === "xdata") {
                     const baseAddr = allocateGlobalXdataBlock(nextXdataAddr, total, diagnostics, `Global XDATA array ${name}`);
-                    xdataArrays.set(name, { name, baseAddr, length: total, elementSize: declaration.size, elementCount: length });
+                    xdataArrays.set(name, { name, baseAddr, length: total, elementSize: declaration.size, elementCount: length, isConst: declaration.isConst });
                     initCode.push(...emitXdataConstantBytes(baseAddr, bytes));
                 }
                 else {
@@ -2044,7 +2051,7 @@ function parseGlobalScalars(source, functions, codeArrays, structDefs, nextVarAd
                     nextVarAddr.value += total;
                     if (nextVarAddr.value > IRAM_USER_LIMIT)
                         diagnostics.push({ level: "error", message: `Global array ${name} exceeds internal RAM 0x30..0x7F.` });
-                    ramArrays.set(name, { name, baseAddr, length: total, elementSize: declaration.size, elementCount: length });
+                    ramArrays.set(name, { name, baseAddr, length: total, elementSize: declaration.size, elementCount: length, isConst: declaration.isConst });
                     for (let i = 0; i < total; i++)
                         initCode.push(`mov ${toAsmByte(baseAddr + i)},#${toAsmByte8(bytes[i] ?? 0)}`);
                 }
@@ -2621,6 +2628,14 @@ function emitExprToLong(expr, ctx, line) {
         }
         return out;
     }
+    const stdlibLong = emitStdlibExpression(trimmed, ctx, line);
+    if (stdlibLong) {
+        // 16-bit library result in B:A, widened to 32 bits by its C return type.
+        stdlibLong.push(`mov ${variableTarget(result)},a`, `mov ${variableTarget(result, 1)},b`);
+        stdlibLong.push(...(stdlibCallReturnType(trimmed)?.signed ? ["mov a,b", "rlc a", "clr a", "subb a,#0x0"] : ["clr a"]));
+        stdlibLong.push(`mov ${variableTarget(result, 2)},a`, `mov ${variableTarget(result, 3)},a`);
+        return stdlibLong;
+    }
     const call = /^([A-Za-z_]\w*)\s*\(([\s\S]*)\)$/.exec(trimmed);
     if (call && ctx.functions.has(call[1].toLowerCase())) {
         const fn = ctx.functions.get(call[1].toLowerCase());
@@ -2679,7 +2694,8 @@ function emitExprToLong(expr, ctx, line) {
 }
 function isFloatExpression(expression, ctx) {
     const text = trimOuter(expression.trim());
-    if (/(?:\.\d|\d[eE][+\-]?\d)[fF]?\b/.test(text) || /\bfloat\b/i.test(text))
+    const unquoted = maskQuotedText(text);
+    if (/(?:\.\d|\d[eE][+\-]?\d)[fF]?\b/.test(unquoted) || /\bfloat\b/i.test(unquoted))
         return true;
     const variable = resolveVariable(text.toLowerCase(), ctx) ?? resolveXdataVariable(text.toLowerCase(), ctx);
     if (variable?.category === "floating")
@@ -2937,6 +2953,77 @@ function emitFloatMul(target, left, right, ctx, line) {
     out.push(`dec ${variableTarget(shiftCount)}`, `sjmp ${shiftLoop}`, `${shiftDone}:`, `mov a,${variableTarget(product)}`, `mov ${variableTarget(a.mantissa, 0)},a`, `mov a,${variableTarget(product, 1)}`, `mov ${variableTarget(a.mantissa, 1)},a`, `mov a,${variableTarget(product, 2)}`, `mov ${variableTarget(a.mantissa, 2)},a`, ...emitFloatPack(target, resultSign, resultExponent, a.mantissa, ctx), `sjmp ${shiftDone}_end`, `${zero}:`, ...emitFloatZero(target), `${shiftDone}_end:`);
     return out;
 }
+/**
+ * Restoring 24-bit mantissa division. Both unpacked mantissas carry the hidden
+ * bit at bit 23, so the ratio lies in [0.5, 2). Choosing 23 or 24 fraction bits
+ * before the loop guarantees the quotient lands in [2^23, 2^24) with no extra
+ * renormalization pass. Division by zero yields IEEE infinity; underflow
+ * yields zero. Like multiplication, the result is truncated (no rounding).
+ */
+function emitFloatDiv(target, left, right, ctx, line) {
+    const a = allocateFloatParts(ctx, "float_div_a", line);
+    const b = allocateFloatParts(ctx, "float_div_b", line);
+    const depth = ctx.floatScratchDepth;
+    const resultSign = ensureVar(ctx, `__float_div_sign_${depth}`, line);
+    const exponent = ensureVar(ctx, `__float_div_exp_${depth}`, line, 2);
+    const dividend = ensureVar(ctx, `__float_dividend_${depth}`, line, 3);
+    const divisor = ensureVar(ctx, `__float_divisor_${depth}`, line, 3);
+    const quotient = ensureVar(ctx, `__float_quotient_${depth}`, line, 3);
+    const remainder = ensureVar(ctx, `__float_remainder_${depth}`, line, 4);
+    const candidate = ensureVar(ctx, `__float_div_candidate_${depth}`, line, 4);
+    const counter = ensureVar(ctx, `__float_div_count_${depth}`, line);
+    const packed = nextLabel(ctx, "float_div_packed");
+    const zeroDividend = nextLabel(ctx, "float_div_zero_dividend");
+    const zeroDivisor = nextLabel(ctx, "float_div_zero_divisor");
+    const infinity = nextLabel(ctx, "float_div_infinity");
+    const underflow = nextLabel(ctx, "float_div_underflow");
+    const geBias127 = nextLabel(ctx, "float_div_ge");
+    const checkOverflow = nextLabel(ctx, "float_div_check_overflow");
+    const divLoop = nextLabel(ctx, "float_div_loop");
+    const noSubtract = nextLabel(ctx, "float_div_no_subtract");
+    const shiftQuotient = nextLabel(ctx, "float_div_shift_quotient");
+    const out = [...emitFloatUnpack(left, a, ctx), ...emitFloatUnpack(right, b, ctx)];
+    out.push(`mov a,${variableTarget(a.sign)}`, `xrl a,${variableTarget(b.sign)}`, `mov ${variableTarget(resultSign)},a`);
+    // Zero divisor -> infinity (0/0 -> NaN), zero dividend -> signed zero. The exponent byte
+    // is zero only for (signed) zero in this backend; subnormals are not produced.
+    out.push(`mov a,${variableTarget(b.exponent)}`, `jnz ${zeroDivisor}_skip`, `ljmp ${zeroDivisor}`, `${zeroDivisor}_skip:`);
+    out.push(`mov a,${variableTarget(a.exponent)}`, `jnz ${zeroDividend}_skip`, `ljmp ${zeroDividend}`, `${zeroDividend}_skip:`);
+    for (let index = 0; index < 3; index++) {
+        out.push(`mov a,${variableTarget(a.mantissa, index)}`, `mov ${variableTarget(dividend, index)},a`, `mov a,${variableTarget(b.mantissa, index)}`, `mov ${variableTarget(divisor, index)},a`);
+    }
+    for (let index = 0; index < 3; index++)
+        out.push(`mov ${variableTarget(quotient, index)},#0x0`);
+    for (let index = 0; index < 4; index++)
+        out.push(`mov ${variableTarget(remainder, index)},#0x0`);
+    // Magnitude compare picks where the hidden bit lands: dividend >= divisor
+    // needs 23 fraction bits (bias 127), otherwise 24 (bias 126).
+    out.push(`mov ${variableTarget(counter)},#0x2f`, `mov a,${variableTarget(dividend, 2)}`, `cjne a,${variableTarget(divisor, 2)},${geBias127}`, `mov a,${variableTarget(dividend, 1)}`, `cjne a,${variableTarget(divisor, 1)},${geBias127}`, `mov a,${variableTarget(dividend, 0)}`, `cjne a,${variableTarget(divisor, 0)},${geBias127}`, `sjmp ${geBias127}`, `${geBias127}:`, `jnc ${geBias127}_ok`, `inc ${variableTarget(counter)}`, `${geBias127}_ok:`);
+    // CJNE sets carry for dividend < divisor: bias 126 in that case, 127
+    // otherwise. Complement carry before ADDC to select the correct bias.
+    out.push("cpl c", `mov a,${variableTarget(a.exponent)}`, "addc a,#0x7e", `mov ${variableTarget(exponent)},a`, "clr a", "addc a,#0x0", `mov ${variableTarget(exponent, 1)},a`, `mov a,${variableTarget(exponent)}`, "clr c", `subb a,${variableTarget(b.exponent)}`, `mov ${variableTarget(exponent)},a`, `mov a,${variableTarget(exponent, 1)}`, "subb a,#0x0", `mov ${variableTarget(exponent, 1)},a`, `mov a,${variableTarget(exponent, 1)}`, `cjne a,#0xff,${checkOverflow}`, `ljmp ${underflow}`, `${checkOverflow}:`, `jz ${checkOverflow}_low`, `ljmp ${infinity}`, `${checkOverflow}_low:`, `mov a,${variableTarget(exponent)}`, `jnz ${checkOverflow}_nonzero`, `ljmp ${underflow}`, `${checkOverflow}_nonzero:`, `cjne a,#0xff,${checkOverflow}_normal`, `ljmp ${infinity}`, `${checkOverflow}_normal:`);
+    out.push(`${divLoop}:`);
+    // dividend <<= 1; the bit shifted out is the next dividend bit.
+    out.push("clr c");
+    for (let index = 0; index < 3; index++)
+        out.push(`mov a,${variableTarget(dividend, index)}`, "rlc a", `mov ${variableTarget(dividend, index)},a`);
+    // remainder = remainder << 1 | dividend bit (32-bit shift through carry).
+    for (let index = 0; index < 4; index++)
+        out.push(`mov a,${variableTarget(remainder, index)}`, "rlc a", `mov ${variableTarget(remainder, index)},a`);
+    // trial subtract: candidate = remainder - divisor (divisor zero-extended).
+    out.push(`mov a,${variableTarget(remainder)}`, "clr c", `subb a,${variableTarget(divisor)}`, `mov ${variableTarget(candidate)},a`);
+    for (let index = 1; index < 4; index++)
+        out.push(`mov a,${variableTarget(remainder, index)}`, `subb a,${index < 3 ? variableTarget(divisor, index) : "#0x0"}`, `mov ${variableTarget(candidate, index)},a`);
+    out.push(`jc ${noSubtract}`);
+    for (let index = 0; index < 4; index++)
+        out.push(`mov a,${variableTarget(candidate, index)}`, `mov ${variableTarget(remainder, index)},a`);
+    out.push("cpl c", `sjmp ${shiftQuotient}`, `${noSubtract}:`, "cpl c", `${shiftQuotient}:`);
+    for (let index = 0; index < 3; index++)
+        out.push(`mov a,${variableTarget(quotient, index)}`, "rlc a", `mov ${variableTarget(quotient, index)},a`);
+    out.push(`djnz ${variableTarget(counter)},${divLoop}`);
+    out.push(...emitFloatPack(target, resultSign, exponent, quotient, ctx), `sjmp ${packed}`);
+    out.push(`${underflow}:`, `ljmp ${zeroDividend}`, `${infinity}:`, ...emitFloatZero(target), `mov ${variableTarget(target, 2)},#0x80`, `mov a,${variableTarget(resultSign)}`, `jz ${infinity}_positive`, `mov ${variableTarget(target, 3)},#0xff`, `sjmp ${packed}`, `${infinity}_positive:`, `mov ${variableTarget(target, 3)},#0x7f`, `sjmp ${packed}`, `${zeroDividend}:`, ...emitFloatZero(target), `mov a,${variableTarget(resultSign)}`, `jz ${packed}`, `mov a,${variableTarget(target, 3)}`, "orl a,#0x80", `mov ${variableTarget(target, 3)},a`, `sjmp ${packed}`, `${zeroDivisor}:`, `mov a,${variableTarget(a.exponent)}`, `jz ${zeroDivisor}_nan`, `ljmp ${infinity}`, `${zeroDivisor}_nan:`, ...emitFloatZero(target), `mov ${variableTarget(target, 2)},#0xc0`, `mov ${variableTarget(target, 3)},#0x7f`, `${packed}:`);
+    return out;
+}
 function emitFloatExprToTarget(expr, target, ctx, line) {
     const trimmed = trimOuter(expr.trim());
     const constant = tryEvalFloatConst(trimmed);
@@ -2968,7 +3055,7 @@ function emitFloatExprToTarget(expr, target, ctx, line) {
             out.push(...copyScalarBytes(slot, target, 4));
         return out;
     }
-    for (const ops of [["+", "-"], ["*"]]) {
+    for (const ops of [["+", "-"], ["*", "/"]]) {
         const found = findTopLevelBinaryOperator(trimmed, ops);
         if (!found)
             continue;
@@ -2983,9 +3070,13 @@ function emitFloatExprToTarget(expr, target, ctx, line) {
         finally {
             ctx.floatScratchDepth = depth;
         }
-        return [...out, ...(found.op === "*" ? emitFloatMul(target, left, right, ctx, line) : emitFloatAddSub(target, left, right, found.op === "-", ctx, line))];
+        if (found.op === "*")
+            return [...out, ...emitFloatMul(target, left, right, ctx, line)];
+        if (found.op === "/")
+            return [...out, ...emitFloatDiv(target, left, right, ctx, line)];
+        return [...out, ...emitFloatAddSub(target, left, right, found.op === "-", ctx, line)];
     }
-    ctx.diagnostics.push({ level: "error", line, message: "Runtime float division is not implemented yet; use multiplication, addition, or subtraction." });
+    ctx.diagnostics.push({ level: "error", line, message: `Unsupported float expression: ${trimmed}` });
     return emitFloatConstant(target, 0);
 }
 function emitVariableIncDec(variable, op, ctx, line = ctx.currentFunction.lineOffset) {
@@ -3036,10 +3127,6 @@ function emitPointerIncDec(variable, op, ctx) {
 }
 function emitCompoundToVariable(variable, op, rhs, ctx, line) {
     if (variable.category === "floating") {
-        if (op === "/") {
-            ctx.diagnostics.push({ level: "error", line, message: "Runtime float division is not implemented yet; use +=, -=, or *= instead." });
-            return [];
-        }
         const depth = ctx.floatScratchDepth;
         const left = ensureVar(ctx, `__float_compound_left_${depth}`, line, 4);
         const right = ensureVar(ctx, `__float_compound_right_${depth}`, line, 4);
@@ -3053,6 +3140,8 @@ function emitCompoundToVariable(variable, op, rhs, ctx, line) {
         }
         if (op === "*")
             out.push(...emitFloatMul(variable, left, right, ctx, line));
+        else if (op === "/")
+            out.push(...emitFloatDiv(variable, left, right, ctx, line));
         else if (op === "+" || op === "-")
             out.push(...emitFloatAddSub(variable, left, right, op === "-", ctx, line));
         else
@@ -3375,6 +3464,9 @@ function emitExprToWord(expr, ctx, line) {
         }
         return emitRotateWord(args[0], count & 15, rotate16[1].toLowerCase() === "irol" ? "left" : "right", ctx, line);
     }
+    const stdlibWord = emitStdlibExpression(trimmed, ctx, line);
+    if (stdlibWord)
+        return stdlibWord;
     const call = /^([A-Za-z_]\w*)\s*\(([\s\S]*)\)$/.exec(trimmed);
     if (call && ctx.functions.has(call[1].toLowerCase())) {
         const fn = ctx.functions.get(call[1].toLowerCase());
@@ -3617,6 +3709,8 @@ function collectCallees(body, functions) {
         if (functions.has(callee))
             found.add(callee);
     }
+    for (const implicit of stdlibImplicitCallees(cleaned, functions))
+        found.add(implicit);
     return found;
 }
 /**
@@ -3824,6 +3918,9 @@ function inferIntegerExpressionType(expression, ctx, fallback = null) {
         if (fn && fn.returnCategory !== "floating" && fn.returnSize > 0) {
             return { size: fn.returnSize, signed: fn.returnSigned !== false, category: "integer" };
         }
+        const library = fn ? null : stdlibCallReturnType(text);
+        if (library)
+            return { size: library.size, signed: library.signed, category: "integer" };
     }
     // Unary signs preserve the operand type, but a leading minus also makes an
     // otherwise unknown numeric expression signed.
@@ -4110,6 +4207,9 @@ function emitExprToA(expr, ctx, line) {
         const done = nextLabel(ctx, "read_bit_done");
         return [`jnb ${bit},${zero}`, "mov a,#1", `sjmp ${done}`, `${zero}:`, "clr a", `${done}:`];
     }
+    const stdlibByte = emitStdlibExpression(trimmed, ctx, line);
+    if (stdlibByte)
+        return stdlibByte;
     const callMatch = /^([A-Za-z_]\w*)\s*\(([\s\S]*)\)$/.exec(trimmed);
     if (callMatch && ctx.functions.has(callMatch[1].toLowerCase())) {
         const fn = ctx.functions.get(callMatch[1].toLowerCase());
@@ -4386,8 +4486,7 @@ function emitFloatComparisonFalseJump(leftExpr, op, rightExpr, falseLabel, ctx, 
         return comparison ? [] : [`sjmp ${falseLabel}`];
     }
     if (op !== "==" && op !== "!=") {
-        ctx.diagnostics.push({ level: "error", line, message: "Only equality comparisons are implemented for runtime float values." });
-        return [`sjmp ${falseLabel}`];
+        return emitFloatRelationalFalseJump(leftExpr, op, rightExpr, falseLabel, ctx, line);
     }
     const depth = ctx.floatScratchDepth;
     const left = ensureVar(ctx, `__float_cmp_left_${depth}`, line, 4);
@@ -4399,6 +4498,68 @@ function emitFloatComparisonFalseJump(leftExpr, op, rightExpr, falseLabel, ctx, 
         out.push(`mov a,${variableTarget(left, index)}`, `cjne a,${variableTarget(right, index)},${mismatch}`);
     if (op === "!=")
         out.push(`sjmp ${falseLabel}`, `${different}:`);
+    return out;
+}
+/**
+ * IEEE-754 relational comparison (< > <= >=) lowered to branchy sign/exponent/
+ * mantissa checks. Both signed zeros are handled as their own case so that
+ * -0.0 compares equal to +0.0. Every decision point ends with an explicit
+ * jump: true falls to the shared end label, false jumps to the caller's label.
+ */
+function emitFloatRelationalFalseJump(leftExpr, op, rightExpr, falseLabel, ctx, line) {
+    const end = nextLabel(ctx, "float_rel_end");
+    const emitOutcome = (isTrue) => (isTrue ? [`sjmp ${end}`] : [`ljmp ${falseLabel}`]);
+    const depth = ctx.floatScratchDepth;
+    const left = ensureVar(ctx, `__float_cmp_left_${depth}`, line, 4);
+    const right = ensureVar(ctx, `__float_cmp_right_${depth}`, line, 4);
+    const out = [...emitFloatExprToTarget(leftExpr, left, ctx, line), ...emitFloatExprToTarget(rightExpr, right, ctx, line)];
+    const aNonZero = nextLabel(ctx, "float_rel_a_nonzero");
+    const aNonZeroBZeroNeg = nextLabel(ctx, "float_rel_a_neg_b_zero");
+    const aZeroBNeg = nextLabel(ctx, "float_rel_a_zero_b_neg");
+    const bothNonZero = nextLabel(ctx, "float_rel_both");
+    const signsDiffer = nextLabel(ctx, "float_rel_signs");
+    const signsDifferNegPos = nextLabel(ctx, "float_rel_neg_pos");
+    const magnitudeReady = nextLabel(ctx, "float_rel_magnitude");
+    const magnitudeEqual = nextLabel(ctx, "float_rel_equal");
+    const negativePath = nextLabel(ctx, "float_rel_negative");
+    const zeroMagnitude = (value) => [
+        `mov a,${variableTarget(value, 3)}`, "anl a,#0x7f",
+        ...[2, 1, 0].map((index) => `orl a,${variableTarget(value, index)}`),
+    ];
+    out.push(...zeroMagnitude(left), `jnz ${aNonZero}`, ...zeroMagnitude(right), `jnz ${aZeroBNeg}_pos`);
+    // Both zero -> equal: true for <= and >=, false otherwise.
+    out.push(...emitOutcome(op === "<=" || op === ">="));
+    // a != 0, b == 0: a < b iff a is negative.
+    out.push(`${aNonZero}:`, ...zeroMagnitude(right), `jnz ${bothNonZero}`, `mov a,${variableTarget(left, 3)}`, `jb acc.7,${aNonZeroBZeroNeg}`);
+    out.push(...emitOutcome(op === ">" || op === ">="));
+    out.push(`${aNonZeroBZeroNeg}:`, ...emitOutcome(op === "<" || op === "<="));
+    // a == 0, b != 0: a < b iff b is positive.
+    out.push(`${aZeroBNeg}_pos:`, `mov a,${variableTarget(right, 3)}`, `jb acc.7,${aZeroBNeg}`);
+    out.push(...emitOutcome(op === "<" || op === "<="));
+    out.push(`${aZeroBNeg}:`, ...emitOutcome(op === ">" || op === ">="));
+    out.push(`${bothNonZero}:`, `mov a,${variableTarget(left, 3)}`, `xrl a,${variableTarget(right, 3)}`, `jb acc.7,${signsDiffer}`);
+    // Same sign: byte-wise magnitude compare; carry reports pattern_a < pattern_b.
+    for (let index = 3; index >= 0; index--)
+        out.push(`mov a,${variableTarget(left, index)}`, `cjne a,${variableTarget(right, index)},${magnitudeReady}`);
+    out.push(`ljmp ${magnitudeEqual}`, `${magnitudeReady}:`);
+    out.push(`mov a,${variableTarget(left, 3)}`, `jb acc.7,${negativePath}`);
+    // Positive magnitudes: carry (a < b) decides; equal already routed above.
+    if (op === "<" || op === "<=")
+        out.push(`jc ${end}`, `ljmp ${falseLabel}`);
+    else
+        out.push(`jnc ${end}`, `ljmp ${falseLabel}`);
+    // Negative magnitudes: the pattern ordering is reversed.
+    out.push(`${negativePath}:`);
+    if (op === ">" || op === ">=")
+        out.push(`jc ${end}`, `ljmp ${falseLabel}`);
+    else
+        out.push(`jnc ${end}`, `ljmp ${falseLabel}`);
+    out.push(`${magnitudeEqual}:`, ...emitOutcome(op === "<=" || op === ">="));
+    // Opposite signs: the negative value is always the smaller one.
+    out.push(`${signsDiffer}:`, `mov a,${variableTarget(left, 3)}`, `jb acc.7,${signsDifferNegPos}`);
+    out.push(...emitOutcome(op === ">" || op === ">="));
+    out.push(`${signsDifferNegPos}:`, ...emitOutcome(op === "<" || op === "<="));
+    out.push(`${end}:`);
     return out;
 }
 function emitMulDivToA(left, op, right, ctx, line) {
@@ -4516,6 +4677,13 @@ function emitConditionFalseJump(cond, falseLabel, ctx, line) {
     }
     if (cmp && referencesLongValue(cmp.left, ctx) || cmp && referencesLongValue(cmp.right, ctx)) {
         return emitLongComparisonFalseJump(cmp.left, cmp.op, cmp.right, falseLabel, ctx, line);
+    }
+    // A call returning a 16-bit int (strcmp(), strlen(), atoi(), user int
+    // functions) must be compared as a word with the C signedness of its type.
+    if (cmp && (isWordCallOperand(cmp.left, ctx) || isWordCallOperand(cmp.right, ctx))) {
+        if (cmp.op === "==" || cmp.op === "!=")
+            return emitWordExpressionEqualityFalseJump(cmp.left, cmp.op, cmp.right, falseLabel, ctx, line);
+        return emitWideRelationalFalseJump(cmp.left, cmp.op, cmp.right, isSignedWordExpr(cmp.left, cmp.right, ctx), falseLabel, ctx, line);
     }
     if (cmp) {
         const leftBit = ctx.sbitMap.get(cmp.left.toLowerCase());
@@ -5773,7 +5941,7 @@ function switchExpressionSize(expression, ctx) {
     const identifiers = maskQuotedText(expression).match(/[A-Za-z_]\w*/g) ?? [];
     for (const identifier of identifiers) {
         const lowered = identifier.toLowerCase();
-        if ((resolveVariable(lowered, ctx)?.size ?? 0) > 1 || (resolveXdataVariable(lowered, ctx)?.size ?? 0) > 1 || ctx.sfr16Map.has(lowered) || (ctx.functions.get(lowered)?.returnSize ?? 0) > 1)
+        if ((resolveVariable(lowered, ctx)?.size ?? 0) > 1 || (resolveXdataVariable(lowered, ctx)?.size ?? 0) > 1 || ctx.sfr16Map.has(lowered) || (ctx.functions.get(lowered)?.returnSize ?? 0) > 1 || (!ctx.functions.has(lowered) && isStdlibFunction(lowered)))
             return 2;
     }
     const wideConstant = tryEvalConstWide(expression);
@@ -5860,6 +6028,9 @@ function emitCopyStructObject(target, source, ctx, line) {
 }
 function codePointerImmediate(expr, ctx) {
     const text = trimOuter(expr.trim());
+    const literalLabel = internStdlibStringLiteral(ctx.stdlib, text);
+    if (literalLabel)
+        return { low: `low(${literalLabel})`, high: `high(${literalLabel})` };
     const arrayIndex = /^([A-Za-z_]\w*)\s*\[\s*(.+)\s*\]$/.exec(text);
     if (arrayIndex && ctx.arrays.has(arrayIndex[1].toLowerCase())) {
         const array = ctx.arrays.get(arrayIndex[1].toLowerCase());
@@ -6040,7 +6211,9 @@ function tryEvalConst(raw) {
         findTopLevelBinaryOperator(expr, ["||", "&&", "==", "!=", "<=", ">=", "<<", ">>", "|", "^", "&", "+", "-", "*", "/", "%", "<", ">"])))
         return null;
     // Keil/A51-style numeric suffixes are accepted as a convenience in C constants too.
-    expr = expr.replace(/\b([0-9A-F]+)h\b/gi, (_match, hex) => `0x${hex}`);
+    // A51 rule: an H-suffixed hex literal starts with a decimal digit (0FFh), so
+    // identifiers such as `ch` or `ah` are never mistaken for numbers.
+    expr = expr.replace(/\b([0-9][0-9A-F]*)h\b/gi, (_match, hex) => `0x${hex}`);
     expr = expr.replace(/\b([01]+)b\b/gi, (_match, bits) => `0b${bits}`);
     // Character constants used by the methodology examples: 'A', '\n', '\x41', '\101'.
     expr = expr.replace(/'(?:\\.|[^'\\])+'/g, (token) => {
@@ -6082,7 +6255,9 @@ function tryEvalConstWide(raw) {
     let expr = cast.expression.trim();
     if (!expr)
         return null;
-    expr = expr.replace(/\b([0-9A-F]+)h\b/gi, (_match, hex) => `0x${hex}`);
+    // A51 rule: an H-suffixed hex literal starts with a decimal digit (0FFh), so
+    // identifiers such as `ch` or `ah` are never mistaken for numbers.
+    expr = expr.replace(/\b([0-9][0-9A-F]*)h\b/gi, (_match, hex) => `0x${hex}`);
     expr = expr.replace(/\b([01]+)b\b/gi, (_match, bits) => `0b${bits}`);
     expr = expr.replace(/'(?:\\.|[^'\\])+'/g, (token) => {
         const decoded = decodeCCharacter(token);
@@ -6649,4 +6824,79 @@ function findMatchingParenLike(source, openIndex, openChar, closeChar) {
         }
     }
     return -1;
+}
+// ---------------------------------------------------------------------------
+// Built-in string/printf library glue (implementation in c51StdLib.ts). A
+// same-named user function always wins: the library is used only when the
+// program does not define the function itself.
+function createStdlibHost(ctx, line) {
+    return {
+        error: (message) => ctx.diagnostics.push({ level: "error", line, message }),
+        warning: (message) => ctx.diagnostics.push({ level: "warning", line, message }),
+        label: (prefix) => nextLabel(ctx, prefix),
+        emitWord: (expr) => emitExprToWord(expr, ctx, line),
+        emitByte: (expr) => emitExprToA(expr, ctx, line),
+        integerType: (expr) => {
+            const type = inferIntegerExpressionType(expr, ctx);
+            return type ? { size: type.size, signed: type.signed } : null;
+        },
+        isFloat: (expr) => isFloatExpression(expr, ctx),
+        constValue: (expr) => tryEvalConst(expr),
+        lookup: (name) => lookupStdlibSymbol(name, ctx),
+        isUserFunction: (name) => ctx.functions.has(name.toLowerCase()),
+        tempAddress: (name, size) => ensureVar(ctx, name, line, size).addr,
+        userFunction: (name) => ctx.functions.get(name.toLowerCase()),
+    };
+}
+function lookupStdlibSymbol(name, ctx) {
+    const lowered = name.toLowerCase();
+    const pointerKind = ctx.pointerVars.get(lowered);
+    if (pointerKind) {
+        return {
+            type: "pointer",
+            space: pointerKind,
+            elementSize: ctx.pointerElementSizes.get(lowered) ?? 1,
+            pointeeConst: ctx.pointerPointeeConst.get(lowered) === true || pointerKind === "code",
+            isStruct: ctx.pointerStructTypes.has(lowered),
+        };
+    }
+    const ramArray = ctx.localArrays.get(lowered);
+    if (ramArray)
+        return { type: "array", space: "ram", address: ramArray.baseAddr, elementSize: ramArray.elementSize, isConst: ramArray.isConst === true };
+    const xdataArray = ctx.xdataArrays.get(lowered);
+    if (xdataArray)
+        return { type: "array", space: "xdata", address: xdataArray.baseAddr, elementSize: xdataArray.elementSize, isConst: xdataArray.isConst === true };
+    const codeArray = ctx.arrays.get(lowered);
+    if (codeArray)
+        return { type: "codeArray", label: codeArray.name, elementSize: codeArray.elementSize };
+    const xdataVariable = resolveXdataVariable(lowered, ctx);
+    if (xdataVariable) {
+        return { type: "scalar", space: "xdata", address: xdataVariable.addr, size: xdataVariable.size, isConst: xdataVariable.isConst === true, isFloat: xdataVariable.category === "floating" };
+    }
+    const variable = resolveVariable(lowered, ctx);
+    if (variable) {
+        return { type: "scalar", space: "ram", address: variable.addr, size: variable.size, isConst: variable.isConst === true, isFloat: variable.category === "floating" };
+    }
+    return null;
+}
+function emitStdlibStatement(raw, ctx, line) {
+    const call = parseWholeCall(raw);
+    if (!call || ctx.functions.has(call.name) || !isStdlibFunction(call.name))
+        return null;
+    return emitStdlibCall(ctx.stdlib, call.name, call.args, createStdlibHost(ctx, line), false);
+}
+function emitStdlibExpression(expr, ctx, line) {
+    const call = parseWholeCall(expr);
+    if (!call || ctx.functions.has(call.name) || !isStdlibFunction(call.name))
+        return null;
+    return emitStdlibCall(ctx.stdlib, call.name, call.args, createStdlibHost(ctx, line), true);
+}
+function isWordCallOperand(expr, ctx) {
+    const call = parseWholeCall(trimOuter(expr.trim()));
+    if (!call)
+        return false;
+    const fn = ctx.functions.get(call.name);
+    if (fn)
+        return fn.returnSize === 2 && fn.returnCategory !== "floating";
+    return isStdlibFunction(call.name);
 }

@@ -1,4 +1,5 @@
-import { ADUC841_BITS, ADUC841_INTERRUPTS, ADUC841_SFR, hex8, hex16, } from "../mcu/aduc841.js?v=mvoawuqj";
+import { ADUC841_BITS, ADUC841_INTERRUPTS, ADUC841_SFR, hex8, hex16, } from "../mcu/aduc841.js";
+import { C51_STDLIB_SIGNATURES } from "./c51StdLib.js";
 /** Every classic MCS-51 mnemonic accepted by the built-in assembler. */
 const ASM_FORMS = {
     ACALL: [["ACALL label", "11-bit code address"]],
@@ -190,6 +191,7 @@ export const C_MEMORY_QUALIFIERS = new Set(`
   __data __idata __bdata __xdata __pdata __code
 `.trim().split(/\s+/));
 export const C_BUILTINS = new Set([
+    ...C51_STDLIB_SIGNATURES.map(item => item.name),
     "_nop_", "_crol_", "_cror_", "_irol_", "_iror_", "_testbit_", "delay",
     "set_bit", "clear_bit", "toggle_bit", "pulse_bit", "read_bit", "wait_bit_high", "wait_bit_low",
     "enable_interrupts", "disable_interrupts", "start_timer0", "stop_timer0", "start_timer1", "stop_timer1",
@@ -242,6 +244,13 @@ const CONTROL_SNIPPETS = [
     cSnippet("irol", "Rotate an unsigned int left", "value = _irol_(value, 1);", ["_irol_", "intrinsic"]),
     cSnippet("iror", "Rotate an unsigned int right", "value = _iror_(value, 1);", ["_iror_", "intrinsic"]),
     cSnippet("testbit", "Test and clear a bit", "value = _testbit_(FLAG);", ["_testbit_", "intrinsic"]),
+    cSnippet("strlen", "16-bit string length, excluding the NUL terminator", "strlen(text)", ["string.h", "length"]),
+    cSnippet("strcpy", "Copy a NUL-terminated string into a writable buffer", "strcpy(buffer, text)", ["string.h", "copy"]),
+    cSnippet("strcat", "Append a string to a writable buffer with enough capacity", "strcat(buffer, text)", ["string.h", "append"]),
+    cSnippet("strcmp", "Compare strings: negative, zero, or positive result", "strcmp(left, right)", ["string.h", "compare"]),
+    cSnippet("atoi", "Parse a signed 16-bit decimal integer from a string", "atoi(text)", ["stdlib.h", "parse"]),
+    cSnippet("itoa", "Convert a 16-bit integer to a string, radix 2 through 36", "itoa(value, buffer, 10)", ["stdlib.h", "number"]),
+    cSnippet("printf", "Formatted output through user-defined int putchar(int ch); no %f", 'printf("value=%d\\n", value)', ["stdio.h", "format", "putchar"]),
     cSnippet("set_bit", "Set an sbit or direct port bit", "set_bit(P1.0);", ["intrinsic", "bit", "port"]),
     cSnippet("clear_bit", "Clear an sbit or direct port bit", "clear_bit(P1.0);", ["intrinsic", "bit", "port"]),
     cSnippet("toggle_bit", "Toggle an sbit or direct port bit", "toggle_bit(P1.0);", ["intrinsic", "bit", "port"]),
@@ -258,6 +267,9 @@ const PREPROCESSOR_COMPLETIONS = [
     cSnippet("#include intrins.h", "Built-in C51 intrinsic header", "#include <intrins.h>", ["include", "intrins"]),
     cSnippet("#include stdint.h", "Built-in fixed-width integer types", "#include <stdint.h>", ["include", "uint8_t", "uint16_t"]),
     cSnippet("#include stdbool.h", "Built-in bool, true and false", "#include <stdbool.h>", ["include", "bool"]),
+    cSnippet("#include string.h", "Built-in strlen, strcpy, strcat and strcmp", "#include <string.h>", ["include", "strings"]),
+    cSnippet("#include stdlib.h", "Built-in atoi and itoa", "#include <stdlib.h>", ["include", "conversion"]),
+    cSnippet("#include stdio.h", "Built-in printf; define putchar for the output device", "#include <stdio.h>", ["include", "printf"]),
     cSnippet("#define", "Object-like macro", "#define NAME value", ["define", "macro"]),
     cSnippet("#define function", "Function-like macro", "#define NAME(value) ((value) + 1)", ["define", "macro", "function"]),
     cSnippet("#define multiline", "Continued function-like macro", "#define NAME(value) \\\n    ((value) + 1)", ["define", "macro", "continuation", "multiline"], "Preprocessor", "multiline #define"),

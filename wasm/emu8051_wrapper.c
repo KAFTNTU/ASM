@@ -51,6 +51,16 @@ struct em8051 *emu_create(uint32_t code_mem_size, uint32_t xdata_size)
     return 0;
   }
 
+  // ADuC841 has 256 bytes of IRAM. The upper half is accessed indirectly,
+  // including by the hardware stack; it is separate from the SFR bank.
+  cpu->mUpperData = (unsigned char *)calloc(128, 1);
+  if (!cpu->mUpperData) {
+    free(cpu->mExtData);
+    free(cpu->mCodeMem);
+    free(cpu);
+    return 0;
+  }
+
   reset(cpu, true);
   return cpu;
 }
@@ -61,6 +71,7 @@ void emu_destroy(struct em8051 *cpu)
   if (!cpu) return;
   if (cpu->mCodeMem) free(cpu->mCodeMem);
   if (cpu->mExtData) free(cpu->mExtData);
+  if (cpu->mUpperData) free(cpu->mUpperData);
   free(cpu);
 }
 

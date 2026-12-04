@@ -40,8 +40,29 @@ try {
   }
   emu.emu_set_sfr(cpuPtr, 0x81, 0x2f);
   assert.equal(emu.emu_get_sfr(cpuPtr, 0x81), 0x2f, "SP should be directly editable");
+  emu.emu_reset(cpuPtr, 1);
+  const upperStackProgram = [
+    0x75, 0x81, 0x7e, // MOV SP,#7Eh
+    0x75, 0x80, 0xa5, // MOV P0,#A5h
+    0x74, 0x11, 0xc0, 0xe0, // PUSH 11h to 7Fh
+    0x74, 0x22, 0xc0, 0xe0, // PUSH 22h to upper IRAM 80h
+    0x74, 0x33, 0xc0, 0xe0, // PUSH 33h to upper IRAM 81h
+    0xd0, 0x32, 0xd0, 0x31, 0xd0, 0x30, // POP to RAM
+    0x78, 0x90, 0x76, 0x5a, 0xe6, 0xf5, 0x33, // indirect upper RAM roundtrip
+    0x80, 0xfe,
+  ];
+  upperStackProgram.forEach((value, address) => emu.emu_write_code(cpuPtr, address, value));
+  emu.emu_reset(cpuPtr, 0);
+  for (let tick = 0; tick < 200; tick++) emu.emu_tick(cpuPtr);
+  assert.equal(emu.emu_get_sfr(cpuPtr, 0x80), 0xa5, "upper stack must not overwrite P0");
+  assert.equal(emu.emu_get_sfr(cpuPtr, 0x81), 0x7e, "upper stack must not overwrite SP");
+  for (const [address, value] of [[0x30, 0x11], [0x31, 0x22], [0x32, 0x33], [0x33, 0x5a], [0x80, 0x22], [0x81, 0x33], [0x90, 0x5a]]) {
+    assert.equal(emu.emu_read_iram(cpuPtr, address), value, `upper stack/indirect RAM at ${address.toString(16)}`);
+  }
+  emu.emu_reset(cpuPtr, 1);
+  assert.equal(emu.emu_read_iram(cpuPtr, 0x80), 0, "reset clears upper IRAM");
 } finally {
   emu.emu_destroy(cpuPtr);
 }
 
-console.log(`Memory input and WASM layout tests passed (${examples.length + 7 + 8} assertions)`);
+console.log(`Memory input, WASM layout and upper stack tests passed (${examples.length + 7 + 8 + 10} assertions)`);

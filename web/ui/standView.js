@@ -1,16 +1,16 @@
-import { EmuBoardController } from "../vm/emuBoardController.js?v=mvoawuqj";
-import { flashAduc841, isAduc841SerialSupported, } from "../vm/aduc841Serial.js?v=mvoawuqj";
-import { SFR } from "../vm/st841Map.js?v=mvoawuqj";
-import { compileAsm } from "./asmCompiler.js?v=mvoawuqj";
-import { checkC } from "./cChecker.js?v=mvoawuqj";
-import { transpileCToAsm } from "./cTranspiler.js?v=mvoawuqj";
-import { createMotorPanel } from "./motorPanel.js?v=mvoawuqj";
-import { LiveAudioMonitor } from "./liveAudioMonitor.js?v=mvoawuqj";
-import { createLogicEditor } from "./logicEditor.js?v=mvoawuqj";
-import { ASM_DIRECTIVES, ASM_HIGHLIGHT_SYMBOLS, ASM_MNEMONICS, C_BUILTINS, C_HIGHLIGHT_SYMBOLS, C_KEYWORDS, C_MEMORY_QUALIFIERS, C_TYPE_NAMES, getCodeCompletions, } from "./codeCompletions.js?v=mvoawuqj";
-import { MemoryTable } from "./memoryTable.js?v=mvoawuqj";
-import { createFloatingWindow } from "./floatingWindow.js?v=mvoawuqj";
-import { LAYOUT_STORAGE_KEY, STAND_ITEMS, STAND_ITEM_IDS, TOOLBAR_CONTROL_IDS, TOOLBAR_CONTROLS, TOOLBAR_GROUP_IDS, TOOLBAR_GROUPS, clampStandPlacement, defaultInterfaceLayout, loadInterfaceLayout, } from "./interfaceLayout.js?v=mvoawuqj";
+import { EmuBoardController } from "../vm/emuBoardController.js";
+import { flashAduc841, isAduc841SerialSupported, } from "../vm/aduc841Serial.js";
+import { SFR } from "../vm/st841Map.js";
+import { compileAsm } from "./asmCompiler.js";
+import { checkC } from "./cChecker.js";
+import { transpileCToAsm } from "./cTranspiler.js";
+import { createMotorPanel } from "./motorPanel.js";
+import { LiveAudioMonitor } from "./liveAudioMonitor.js";
+import { createLogicEditor } from "./logicEditor.js";
+import { ASM_DIRECTIVES, ASM_HIGHLIGHT_SYMBOLS, ASM_MNEMONICS, C_BUILTINS, C_HIGHLIGHT_SYMBOLS, C_KEYWORDS, C_MEMORY_QUALIFIERS, C_TYPE_NAMES, getCodeCompletions, } from "./codeCompletions.js";
+import { MemoryTable } from "./memoryTable.js";
+import { createFloatingWindow } from "./floatingWindow.js";
+import { LAYOUT_STORAGE_KEY, STAND_ITEMS, STAND_ITEM_IDS, TOOLBAR_CONTROL_IDS, TOOLBAR_CONTROLS, TOOLBAR_GROUP_IDS, TOOLBAR_GROUPS, clampStandPlacement, defaultInterfaceLayout, loadInterfaceLayout, } from "./interfaceLayout.js";
 const EDITOR_UNDO_GROUP_MS = 700;
 const EDITOR_HISTORY_LIMIT = 300;
 const UI_LANGUAGE_KEY = "st841.ui.language";
@@ -668,16 +668,17 @@ export function renderStand(params) {
     // Do not accumulate high-frequency scope samples until the user opens it.
     board.scope.setRecordingEnabled(false);
     windowCard.appendChild(motorPanel.element);
-    const logicEditor = createLogicEditor({ board });
+    const logicEditor = createLogicEditor({
+        board,
+        getAdcReferenceVoltage: (mode) => cpu.getAdcReferenceVoltage(mode),
+    });
     windowCard.appendChild(logicEditor.element);
     const relocalizePanels = () => window.queueMicrotask(() => {
         localizeStaticSubtree(motorPanel.element, uiLanguage);
         localizeStaticSubtree(motorPanel.scopeElement, uiLanguage);
-        localizeStaticSubtree(logicEditor.element, uiLanguage);
     });
     motorPanel.element.addEventListener("click", relocalizePanels);
     motorPanel.scopeElement.addEventListener("click", relocalizePanels);
-    logicEditor.element.addEventListener("click", relocalizePanels);
     const mainRow = el("div", { class: "mainRow" });
     const boardPane = el("section", { class: "boardPane" });
     const editorPane = el("section", { class: "editorPane" });
@@ -1850,7 +1851,9 @@ export function renderStand(params) {
                 await cpu.loadHex(currentHex);
                 programLoaded = true;
             }
+            logicEditor.syncNow();
             cpu.step(1);
+            logicEditor.syncNow();
             isRunning = false;
             syncRunButton();
             updateRuntimeBar();
@@ -2882,7 +2885,6 @@ export function renderStand(params) {
         motorHint.textContent = t("stepperMotor");
         localizeStaticSubtree(motorPanel.element, uiLanguage);
         localizeStaticSubtree(motorPanel.scopeElement, uiLanguage);
-        localizeStaticSubtree(logicEditor.element, uiLanguage);
         syncRunButton();
         syncThemeButton();
         syncFullscreenButton();

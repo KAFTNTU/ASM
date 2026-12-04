@@ -1,4 +1,4 @@
-import { ASM_DIRECTIVES, ASM_MNEMONICS } from "./codeCompletions.js?v=mvoawuqj";
+import { ASM_DIRECTIVES, ASM_MNEMONICS } from "./codeCompletions.js";
 export function checkC(source) {
     const diagnostics = [];
     const text = source.replace(/\r/g, "");

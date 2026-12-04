@@ -416,4 +416,39 @@ for (const [code, expected] of [[0b000, 0], [0b001, 1], [0b011, 2], [0b111, 3]])
   ok(validateProject(project).some((error) => error.includes('закінчується не на вході')), 'invalid destination pin rejected');
 }
 
+// v8: old projects without bendPoints remain valid, while routed wires keep
+// their editable waypoints without affecting circuit evaluation.
+{
+  const project = createEmptyLogicProject();
+  const circuit = project.circuits[project.rootCircuitId];
+  const source = add(circuit, 'CONST1');
+  const target = add(circuit, 'LED');
+  connect(circuit, source, 'out', target, 'in');
+  eq(validateProject(project).length, 0, 'legacy wire without bend points validates');
+  circuit.wires[0].bendPoints = [{ x: 120, y: 80 }, { x: 240, y: 160 }];
+  eq(validateProject(project).length, 0, 'wire bend points validate');
+  eq(pin(evaluateCircuit(project, circuit.id), target, 'in'), 1, 'wire routing metadata does not change evaluation');
+  circuit.wires[0].bendPoints = [{ x: Number.NaN, y: 0 }];
+  ok(validateProject(project).some((error) => error.includes('координату точки згину')), 'invalid bend point rejected');
+}
+
+// v10: EasyEDA-style airwire metadata keeps a real electrical connection.
+{
+  const project = createEmptyLogicProject();
+  const circuit = project.circuits[project.rootCircuitId];
+  const source = add(circuit, 'CONST1');
+  const target = add(circuit, 'LED');
+  circuit.wires.push({
+    id: 'air1',
+    from: { componentId: source.id, pinId: 'out' },
+    to: { componentId: target.id, pinId: 'in' },
+    mode: 'air',
+    netName: 'NET1',
+  });
+  eq(validateProject(project).length, 0, 'airwire metadata validates');
+  eq(pin(evaluateCircuit(project, circuit.id), target, 'in'), 1, 'airwire remains electrically connected');
+  circuit.wires[0].mode = 'unknown';
+  ok(validateProject(project).some((error) => error.includes('невідомий режим')), 'unknown wire mode rejected');
+}
+
 console.log(`Logic-circuit editor tests: PASS (${assertions} assertions)`);

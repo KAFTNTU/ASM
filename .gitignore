@@ -3,3 +3,5 @@ dist/
 .vite/
 *.log
 *.tmp
+/tools/wasi-sdk*/
+/tools/wasi-sdk*.tar.gz
