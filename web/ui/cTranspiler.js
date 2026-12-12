@@ -668,11 +668,21 @@ function transpileStatement(statement, lineOffset, ctx) {
         if (ctx.pointerVars.has(loweredName) && variable) {
             return { code: emitPointerIncDec(variable, op, ctx), needDelay: false, needWrite: false };
         }
+        if (variable?.category === "floating") {
+            return { code: emitCompoundToVariable(variable, op[0], "1", ctx, line), needDelay: false, needWrite: false };
+        }
         if (variable && variable.size >= 2) {
             const skip = nextLabel(ctx, "word_inc_skip");
-            const code = op === "++"
-                ? [`inc ${variableTarget(variable)}`, `mov a,${variableTarget(variable)}`, `jnz ${skip}`, `inc ${variableTarget(variable, 1)}`, `${skip}:`]
-                : [`mov a,${variableTarget(variable)}`, `jnz ${skip}`, `dec ${variableTarget(variable, 1)}`, `${skip}:`, `dec ${variableTarget(variable)}`];
+            const code = [];
+            // Carry/borrow ripples through every byte (2 for int, 4 for long).
+            for (let i = 0; i < variable.size; i++) {
+                const last = i === variable.size - 1;
+                if (op === "++")
+                    code.push(`inc ${variableTarget(variable, i)}`, ...(last ? [] : [`mov a,${variableTarget(variable, i)}`, `jnz ${skip}`]));
+                else
+                    code.push(`mov a,${variableTarget(variable, i)}`, `dec ${variableTarget(variable, i)}`, ...(last ? [] : [`jnz ${skip}`]));
+            }
+            code.push(`${skip}:`);
             return { code, needDelay: false, needWrite: false };
         }
         return { code: [`${op === "++" ? "inc" : "dec"} ${target}`], needDelay: false, needWrite: false };
@@ -781,6 +791,16 @@ function transpileStatement(statement, lineOffset, ctx) {
             return { code: [], needDelay: false, needWrite: false };
         }
         return { code: emitAssignToTarget(left, assign[2], ctx, line), needDelay: false, needWrite: false };
+    }
+    // Fallback: element/member compound assignment and ++/-- (`a[i] += 5`, `p->n++`)
+    // lowered to a plain assignment when the lvalue has no side effects.
+    const lvalueOp = /^([A-Za-z_][\w\s.\[\]>-]*?)\s*(?:(<<|>>|[|&^+\-*/%])=\s*([\s\S]+)|(\+\+|--))$/.exec(rawNoSemi);
+    const pre = /^(\+\+|--)\s*([A-Za-z_][\w\s.\[\]>-]*)$/.exec(rawNoSemi);
+    const lhs = pre ? pre[2].trim() : lvalueOp?.[1].trim();
+    if (lhs && /[\[.]|->/.test(lhs) && !/\+\+|--|\(/.test(lhs)) {
+        const op = pre ? pre[1][0] : lvalueOp[2] ?? lvalueOp[4][0];
+        const rhs = pre || !lvalueOp[2] ? "1" : lvalueOp[3];
+        return transpileStatement({ ...statement, text: `${lhs} = ${lhs} ${op} (${rhs});` }, lineOffset, ctx);
     }
     ctx.diagnostics.push({ level: "error", line, message: `C line not translated: ${raw}` });
     return { code: [], needDelay: false, needWrite: false };
@@ -2601,9 +2621,52 @@ function referencesLongValue(expression, ctx) {
     }
     return false;
 }
+/** A float value used where an integer is required (C converts by truncating toward zero). */
+function isFloatToIntegerOperand(text, ctx) {
+    if (/^sizeof\b/.test(text) || peelLeadingScalarCasts(text).type)
+        return false;
+    if (findComparator(text) || findTopLevelBinaryOperator(text, ["&&", "||"]) || findTopLevelTernary(text))
+        return false;
+    if (unsupportedArithmeticLiteral(text) != null)
+        return false;
+    if (isFloatExpression(text, ctx))
+        return true;
+    // Arithmetic mixing a float operand (`a * 4`, `a + b`) is evaluated in float.
+    if (!findTopLevelBinaryOperator(text, ["+", "-", "*", "/"]) || findTopLevelBinaryOperator(text, ["|", "^", "&", "<<", ">>", "%"]))
+        return false;
+    return (maskQuotedText(text).match(/[A-Za-z_]\w*/g) ?? []).some((name) => isFloatExpression(name, ctx));
+}
+/** Convert a float expression to a truncated 32-bit integer stored in `result`. */
+function emitFloatToInteger(expr, result, ctx, line) {
+    const source = ensureVar(ctx, `__f2i_src_${ctx.floatScratchDepth}`, line, 4);
+    const parts = allocateFloatParts(ctx, "f2i", line);
+    const count = ensureVar(ctx, "__f2i_count", line);
+    const [zero, left, leftLoop, rightLoop, sign, done] = ["zero", "left", "left_loop", "right_loop", "sign", "done"].map((name) => nextLabel(ctx, `f2i_${name}`));
+    const r = (index) => variableTarget(result, index);
+    const m = (index) => variableTarget(parts.mantissa, index);
+    const exp = variableTarget(parts.exponent);
+    const cnt = variableTarget(count);
+    return [
+        ...emitFloatExprToTarget(expr, source, ctx, line),
+        ...emitFloatUnpack(source, parts, ctx),
+        `mov a,${m(0)}`, `mov ${r(0)},a`, `mov a,${m(1)}`, `mov ${r(1)},a`, `mov a,${m(2)}`, `mov ${r(2)},a`, `mov ${r(3)},#0x0`,
+        `mov a,${exp}`, "clr c", "subb a,#0x7f", `jc ${zero}`,
+        `mov a,${exp}`, "clr c", "subb a,#0x96", `jnc ${left}`,
+        "mov a,#0x96", "clr c", `subb a,${exp}`, `mov ${cnt},a`,
+        `${rightLoop}:`, "clr c", `mov a,${r(2)}`, "rrc a", `mov ${r(2)},a`, `mov a,${r(1)}`, "rrc a", `mov ${r(1)},a`, `mov a,${r(0)}`, "rrc a", `mov ${r(0)},a`, `djnz ${cnt},${rightLoop}`,
+        `sjmp ${sign}`,
+        `${left}:`, `jz ${sign}`, `mov ${cnt},a`,
+        `${leftLoop}:`, "clr c", ...[0, 1, 2, 3].flatMap((index) => [`mov a,${r(index)}`, "rlc a", `mov ${r(index)},a`]), `djnz ${cnt},${leftLoop}`,
+        `${sign}:`, `mov a,${variableTarget(parts.sign)}`, `jz ${done}`, ...emitLongNegateInPlace(result), `sjmp ${done}`,
+        `${zero}:`, `mov ${r(0)},#0x0`, `mov ${r(1)},#0x0`, `mov ${r(2)},#0x0`, `mov ${r(3)},#0x0`,
+        `${done}:`,
+    ];
+}
 function emitExprToLong(expr, ctx, line) {
     const result = ensureVar(ctx, "__long_result", line, 4);
     const trimmed = trimOuter(expr.trim());
+    if (isFloatToIntegerOperand(trimmed, ctx))
+        return emitFloatToInteger(trimmed, result, ctx, line);
     const constant = tryEvalConstWide(trimmed);
     if (constant != null)
         return emitLongConstant(result, constant);
@@ -3024,6 +3087,34 @@ function emitFloatDiv(target, left, right, ctx, line) {
     out.push(`${underflow}:`, `ljmp ${zeroDividend}`, `${infinity}:`, ...emitFloatZero(target), `mov ${variableTarget(target, 2)},#0x80`, `mov a,${variableTarget(resultSign)}`, `jz ${infinity}_positive`, `mov ${variableTarget(target, 3)},#0xff`, `sjmp ${packed}`, `${infinity}_positive:`, `mov ${variableTarget(target, 3)},#0x7f`, `sjmp ${packed}`, `${zeroDividend}:`, ...emitFloatZero(target), `mov a,${variableTarget(resultSign)}`, `jz ${packed}`, `mov a,${variableTarget(target, 3)}`, "orl a,#0x80", `mov ${variableTarget(target, 3)},a`, `sjmp ${packed}`, `${zeroDivisor}:`, `mov a,${variableTarget(a.exponent)}`, `jz ${zeroDivisor}_nan`, `ljmp ${infinity}`, `${zeroDivisor}_nan:`, ...emitFloatZero(target), `mov ${variableTarget(target, 2)},#0xc0`, `mov ${variableTarget(target, 3)},#0x7f`, `${packed}:`);
     return out;
 }
+/** Convert an integer expression (evaluated as 32-bit) to IEEE-754 float in `target` (truncating mantissa). */
+function emitIntegerToFloat(expr, target, ctx, line) {
+    const value = ensureVar(ctx, `__i2f_value_${ctx.floatScratchDepth}`, line, 4);
+    const sign = ensureVar(ctx, "__i2f_sign", line);
+    const exp = ensureVar(ctx, "__i2f_exp", line);
+    const [positive, zero, norm, normDone, expEven, done] = ["positive", "zero", "norm", "norm_done", "exp_even", "done"].map((name) => nextLabel(ctx, `i2f_${name}`));
+    const v = (index) => variableTarget(value, index);
+    const t = (index) => variableTarget(target, index);
+    const signed = inferIntegerExpressionType(expr, ctx)?.signed !== false;
+    return [
+        ...emitExprToLong(expr, ctx, line),
+        ...copyScalarBytes(ensureVar(ctx, "__long_result", line, 4), value, 4),
+        `mov ${variableTarget(sign)},#0x0`,
+        ...(signed ? [`mov a,${v(3)}`, `jnb acc.7,${positive}`, `mov ${variableTarget(sign)},#0x80`, ...emitLongNegateInPlace(value), `${positive}:`] : []),
+        `mov a,${v(0)}`, `orl a,${v(1)}`, `orl a,${v(2)}`, `orl a,${v(3)}`, `jz ${zero}`,
+        `mov ${variableTarget(exp)},#0x9e`,
+        `${norm}:`, `mov a,${v(3)}`, `jb acc.7,${normDone}`, "clr c",
+        ...[0, 1, 2, 3].flatMap((index) => [`mov a,${v(index)}`, "rlc a", `mov ${v(index)},a`]),
+        `dec ${variableTarget(exp)}`, `sjmp ${norm}`,
+        `${normDone}:`,
+        `mov a,${v(1)}`, `mov ${t(0)},a`, `mov a,${v(2)}`, `mov ${t(1)},a`,
+        `mov a,${v(3)}`, "anl a,#0x7f", `mov ${t(2)},a`,
+        `mov a,${variableTarget(exp)}`, `jnb acc.0,${expEven}`, `orl ${t(2)},#0x80`, `${expEven}:`,
+        "clr c", "rrc a", `orl a,${variableTarget(sign)}`, `mov ${t(3)},a`, `sjmp ${done}`,
+        `${zero}:`, ...emitFloatZero(target),
+        `${done}:`,
+    ];
+}
 function emitFloatExprToTarget(expr, target, ctx, line) {
     const trimmed = trimOuter(expr.trim());
     const constant = tryEvalFloatConst(trimmed);
@@ -3055,6 +3146,9 @@ function emitFloatExprToTarget(expr, target, ctx, line) {
             out.push(...copyScalarBytes(slot, target, 4));
         return out;
     }
+    const mentionsFloat = isFloatExpression(trimmed, ctx) || (maskQuotedText(trimmed).match(/[A-Za-z_]\w*/g) ?? []).some((name) => isFloatExpression(name, ctx));
+    if (!mentionsFloat)
+        return emitIntegerToFloat(trimmed, target, ctx, line);
     for (const ops of [["+", "-"], ["*", "/"]]) {
         const found = findTopLevelBinaryOperator(trimmed, ops);
         if (!found)
@@ -3204,6 +3298,10 @@ function emitAssignToVariable(variable, expr, ctx, line) {
             out.push(`mov ${variableTarget(variable, i)},#${toAsmByte8(constant >> (8 * i))}`);
         return out;
     }
+    if (isFloatToIntegerOperand(trimOuter(expr.trim()), ctx)) {
+        const result = ensureVar(ctx, "__f2i_result", line, 4);
+        return [...emitFloatToInteger(trimOuter(expr.trim()), result, ctx, line), ...copyScalarBytes(result, variable, variable.size)];
+    }
     const sourceVar = resolveVariable(trimOuter(expr).toLowerCase(), ctx);
     if (sourceVar) {
         const out = [];
@@ -3270,6 +3368,10 @@ function emitExprToWord(expr, ctx, line) {
     if (unsupportedLiteral) {
         ctx.diagnostics.push({ level: "error", line, message: unsupportedLiteral });
         return ["clr a", "mov b,#0x0"];
+    }
+    if (isFloatToIntegerOperand(trimmed, ctx)) {
+        const result = ensureVar(ctx, "__f2i_result", line, 4);
+        return [...emitFloatToInteger(trimmed, result, ctx, line), `mov a,${variableTarget(result)}`, `mov b,${variableTarget(result, 1)}`];
     }
     const sizeofMatch = /^sizeof\s*\(([^)]+)\)$/.exec(trimmed);
     if (sizeofMatch) {
@@ -3500,13 +3602,12 @@ function emitExprToWord(expr, ctx, line) {
     }
     if (trimmed.startsWith("+"))
         return emitExprToWord(trimmed.slice(1), ctx, line);
-    const shift = findTopLevelBinaryOperator(trimmed, ["<<", ">>"]);
-    if (shift)
-        return emitWordShift(shift.left, shift.op, shift.right, ctx, line);
-    for (const ops of [["|"], ["^"], ["&"], ["+", "-"], ["*", "/", "%"]]) {
+    for (const ops of [["|"], ["^"], ["&"], ["<<", ">>"], ["+", "-"], ["*", "/", "%"]]) {
         const found = findTopLevelBinaryOperator(trimmed, ops);
         if (!found)
             continue;
+        if (found.op === "<<" || found.op === ">>")
+            return emitWordShift(found.left, found.op, found.right, ctx, line);
         if (found.op === "*" || found.op === "/" || found.op === "%") {
             // Full 16-bit multiply/divide/modulo. The old code path called the 8-bit
             // emitMulDivToA here, which threw away the high byte of both operands.
@@ -3888,8 +3989,16 @@ function isWideMulDivOperand(expr, ctx) {
 }
 /** True when either side of a binary expression is a signed 16-bit quantity. */
 function isSignedWordExpr(left, right, ctx) {
-    const inferred = inferIntegerExpressionType(left, ctx, inferIntegerExpressionType(right, ctx));
-    return inferred?.signed === true;
+    // Usual arithmetic conversions: promote bytes to int, then unsigned wins at equal rank.
+    const l = inferIntegerExpressionType(left, ctx);
+    const r = inferIntegerExpressionType(right, ctx);
+    if (!l || !r)
+        return (l ?? r)?.signed === true;
+    const lp = l.size <= 1 ? { size: 2, signed: true } : l;
+    const rp = r.size <= 1 ? { size: 2, signed: true } : r;
+    if (lp.size !== rp.size)
+        return (lp.size > rp.size ? lp : rp).signed;
+    return lp.signed && rp.signed;
 }
 /**
  * Infer the integer type of an expression well enough for C's usual arithmetic
@@ -3991,9 +4100,44 @@ function emitWordBinary(left, op, right, ctx, line) {
     out.push(`mov a,${variableTarget(lhs)}`, `${opcode} a,${variableTarget(rhs)}`, `mov ${variableTarget(resultLow)},a`, `mov a,${variableTarget(lhs, 1)}`, `${opcode} a,${variableTarget(rhs, 1)}`, "mov b,a", `mov a,${variableTarget(resultLow)}`);
     return out;
 }
-function emitWordShift(left, op, right, ctx, line) {
+/** True when a char comparison mixes signedness, so it must be done on promoted ints. */
+function mixedCharSignedness(left, right, ctx) {
+    const ls = switchSelectorSigned(left, ctx);
+    const rs = switchSelectorSigned(right, ctx);
+    if (ls != null && rs != null)
+        return ls !== rs;
+    const signedness = ls ?? rs;
+    const constant = tryEvalConst(ls != null ? right : left);
+    if (signedness == null || constant == null)
+        return false;
+    const value = constant > 0x7fff ? constant - 0x10000 : constant;
+    return signedness ? value > 127 : value < 0;
+}
+/** Explicit signedness of a plain char variable (undefined for SFRs, pointers, unknowns). */
+function switchSelectorSigned(expr, ctx) {
+    const name = trimOuter(expr.trim()).toLowerCase();
+    if (ctx.pointerVars.has(name))
+        return undefined;
+    const variable = resolveVariable(name, ctx) ?? resolveXdataVariable(name, ctx);
+    return variable && variable.size === 1 && variable.category !== "floating" ? variable.signed : undefined;
+}
+/** Element type of an array element or struct member access (arrays carry no signedness: treated as unsigned). */
+function elementIntegerType(expr, ctx, line) {
+    const text = trimOuter(expr.trim());
+    const access = resolveStructAccess(text, ctx, line, false);
+    if (access)
+        return { size: access.size, signed: access.signed, category: "integer" };
+    const match = /^([A-Za-z_]\w*)\s*\[[^\[\]]+\]$/.exec(text);
+    if (!match)
+        return null;
+    const name = match[1].toLowerCase();
+    const array = ctx.localArrays.get(name) ?? ctx.xdataArrays.get(name) ?? ctx.arrays.get(name);
+    return array ? { size: array.elementSize, signed: false, category: "integer" } : null;
+}
+function emitWordShift(left, op, right, ctx, line, signedOverride) {
     const value = allocateWordTemp(ctx, "word_shift", line);
     const countConst = tryEvalConst(right);
+    const arithmetic = op === ">>" && (signedOverride ?? inferIntegerExpressionType(left, ctx)?.signed) === true;
     const out = [
         ...emitExprToWord(left, ctx, line),
         `mov ${variableTarget(value)},a`,
@@ -4004,7 +4148,7 @@ function emitWordShift(left, op, right, ctx, line) {
             out.push("clr c", `mov a,${variableTarget(value)}`, "rlc a", `mov ${variableTarget(value)},a`, `mov a,${variableTarget(value, 1)}`, "rlc a", `mov ${variableTarget(value, 1)},a`);
         }
         else {
-            out.push("clr c", `mov a,${variableTarget(value, 1)}`, "rrc a", `mov ${variableTarget(value, 1)},a`, `mov a,${variableTarget(value)}`, "rrc a", `mov ${variableTarget(value)},a`);
+            out.push(`mov a,${variableTarget(value, 1)}`, arithmetic ? "mov c,acc.7" : "clr c", "rrc a", `mov ${variableTarget(value, 1)},a`, `mov a,${variableTarget(value)}`, "rrc a", `mov ${variableTarget(value)},a`);
         }
     };
     if (countConst != null) {
@@ -4049,7 +4193,8 @@ function emitAssignToTarget(target, expr, ctx, line) {
         return [`mov ${target},#${toAsmByte8(constValue)}`];
     }
     const lowered = trimmedExpr.toLowerCase();
-    const preferExpression = ctx.localArrays.has(lowered) ||
+    const preferExpression = isFloatToIntegerOperand(trimOuter(trimmedExpr), ctx) ||
+        ctx.localArrays.has(lowered) ||
         resolveStructAccess(trimmedExpr, ctx, line, false) != null ||
         trimmedExpr.startsWith("&") ||
         trimmedExpr.startsWith("*") ||
@@ -4075,6 +4220,10 @@ function emitExprToA(expr, ctx, line) {
     if (unsupportedLiteral) {
         ctx.diagnostics.push({ level: "error", line, message: unsupportedLiteral });
         return ["clr a"];
+    }
+    if (isFloatToIntegerOperand(trimmed, ctx)) {
+        const result = ensureVar(ctx, "__f2i_result", line, 4);
+        return [...emitFloatToInteger(trimmed, result, ctx, line), `mov a,${variableTarget(result)}`];
     }
     const constValue = tryEvalConst(trimmed);
     if (constValue != null)
@@ -4306,13 +4455,13 @@ function emitExprToA(expr, ctx, line) {
         return [...emitExprToA(trimmed.slice(1), ctx, line), "cpl a", "inc a"];
     if (trimmed.startsWith("+"))
         return emitExprToA(trimmed.slice(1), ctx, line);
-    const shift = findTopLevelBinaryOperator(trimmed, ["<<", ">>"]);
-    if (shift)
-        return emitShiftToA(shift.left, shift.op, shift.right, ctx, line);
-    for (const ops of [["|"], ["^"], ["&"], ["+", "-"], ["*", "/", "%"]]) {
+    // Lowest precedence first: | ^ & bind looser than << >>, which bind looser than + -.
+    for (const ops of [["|"], ["^"], ["&"], ["<<", ">>"], ["+", "-"], ["*", "/", "%"]]) {
         const found = findTopLevelBinaryOperator(trimmed, ops);
         if (!found)
             continue;
+        if (found.op === "<<" || found.op === ">>")
+            return emitShiftToA(found.left, found.op, found.right, ctx, line);
         if (found.op === "*" || found.op === "/" || found.op === "%") {
             return emitMulDivToA(found.left, found.op, found.right, ctx, line);
         }
@@ -4591,12 +4740,21 @@ function emitMulDivToA(left, op, right, ctx, line) {
 }
 function emitShiftToA(left, op, right, ctx, line) {
     const count = tryEvalConst(right);
+    const leftType = op === ">>" ? inferIntegerExpressionType(left, ctx) ?? elementIntegerType(left, ctx, line) : null;
+    // Right shifts must see the full 16-bit operand (and its sign) before truncation.
+    if (leftType && leftType.size === 2)
+        return emitWordShift(left, op, right, ctx, line, leftType.signed);
+    if (leftType && leftType.size > 2) {
+        ctx.diagnostics.push({ level: "error", line, message: `Unsupported 32-bit long expression: ${left.trim()}` });
+        return ["clr a"];
+    }
+    const fill = leftType?.signed && leftType.size === 1 ? "mov c,acc.7" : "clr c";
     if (count == null) {
         const counter = ensureVar(ctx, "__shift_count", line);
         const value = ensureVar(ctx, "__shift_value", line);
         const loop = nextLabel(ctx, "shift_loop");
         const done = nextLabel(ctx, "shift_done");
-        const out = [...emitExprToA(left, ctx, line), `mov ${variableTarget(value)},a`, ...emitExprToA(right, ctx, line), `mov ${variableTarget(counter)},a`, `${loop}:`, `mov a,${variableTarget(counter)}`, `jz ${done}`, `mov a,${variableTarget(value)}`, "clr c", op === "<<" ? "rlc a" : "rrc a", `mov ${variableTarget(value)},a`, `dec ${variableTarget(counter)}`, `sjmp ${loop}`, `${done}:`, `mov a,${variableTarget(value)}`];
+        const out = [...emitExprToA(left, ctx, line), `mov ${variableTarget(value)},a`, ...emitExprToA(right, ctx, line), `mov ${variableTarget(counter)},a`, `${loop}:`, `mov a,${variableTarget(counter)}`, `jz ${done}`, `mov a,${variableTarget(value)}`, op === "<<" ? "clr c" : fill, op === "<<" ? "rlc a" : "rrc a", `mov ${variableTarget(value)},a`, `dec ${variableTarget(counter)}`, `sjmp ${loop}`, `${done}:`, `mov a,${variableTarget(value)}`];
         return out;
     }
     const amount = Math.max(0, Math.min(31, count));
@@ -4612,11 +4770,11 @@ function emitShiftToA(left, op, right, ctx, line) {
         out.push(`mov a,${variableTarget(low)}`);
         return out;
     }
-    if (amount >= 8)
+    if (amount >= 8 && fill === "clr c")
         return ["clr a"];
     const out = emitExprToA(left, ctx, line);
-    for (let i = 0; i < amount; i++)
-        out.push("clr c", op === "<<" ? "rlc a" : "rrc a");
+    for (let i = 0; i < Math.min(amount, 8); i++)
+        out.push(op === "<<" ? "clr c" : fill, op === "<<" ? "rlc a" : "rrc a");
     return out;
 }
 function emitApplyBinaryToA(op, rhs, ctx, line) {
@@ -4705,10 +4863,29 @@ function emitConditionFalseJump(cond, falseLabel, ctx, line) {
             return emitWideEqualityFalseJump(leftWide, cmp.op, rightConst, rightWide, falseLabel, ctx);
         }
         if (cmp.op === "==" || cmp.op === "!=") {
+            if (rightConst == null && mixedCharSignedness(cmp.left, cmp.right, ctx)) {
+                return emitWordExpressionEqualityFalseJump(cmp.left, cmp.op, cmp.right, falseLabel, ctx, line);
+            }
+            if (rightConst != null) {
+                // Compare in the promoted (int) domain: a byte atom can never equal a constant
+                // outside its range, while byte arithmetic such as `u + 100` needs a word compare.
+                const leftText = trimOuter(cmp.left);
+                const leftType = inferIntegerExpressionType(leftText, ctx) ?? elementIntegerType(leftText, ctx, line);
+                const arithmetic = findTopLevelBinaryOperator(leftText, ["+", "-", "*", "<<"]) != null;
+                if (arithmetic && leftType && leftType.size >= 2) {
+                    return emitWordExpressionEqualityFalseJump(cmp.left, cmp.op, cmp.right, falseLabel, ctx, line);
+                }
+                const plain = ctx.pointerVars.has(leftText.toLowerCase()) ? undefined : resolveVariable(leftText.toLowerCase(), ctx);
+                const value = rightConst > 0x7fff ? rightConst - 0x10000 : rightConst; // tryEvalConst yields 0..0xFFFF
+                const outOfRange = value < -128 || value > 255 ||
+                    (plain?.size === 1 && plain.category !== "floating" && (plain.signed === true ? value > 127 : plain.signed === false && value < 0));
+                if (outOfRange && !arithmetic)
+                    return cmp.op === "==" ? [`ljmp ${falseLabel}`] : [];
+            }
             const out = [...emitExprToA(cmp.left, ctx, line)];
             const noteq = nextLabel(ctx, "neq");
             if (rightConst != null) {
-                out.push(`cjne a,#${toAsmByte(rightConst)},${noteq}`);
+                out.push(`cjne a,#${toAsmByte8(rightConst)},${noteq}`);
             }
             else {
                 const rhsTarget = resolveTarget(cmp.right.toLowerCase(), ctx);
@@ -4728,10 +4905,9 @@ function emitConditionFalseJump(cond, falseLabel, ctx, line) {
                 out.push(`${noteq}_ok:`);
             }
             else {
-                out.push(`sjmp ${noteq}_ok`);
+                // Equal falls through the CJNE: leave the condition; not-equal continues.
                 out.push(`sjmp ${falseLabel}`);
                 out.push(`${noteq}:`);
-                out.push(`${noteq}_ok:`);
             }
             return out;
         }
@@ -4744,9 +4920,12 @@ function emitConditionFalseJump(cond, falseLabel, ctx, line) {
             ctx.sfr16Map.has(trimOuter(cmp.left).toLowerCase()) ||
             ctx.sfr16Map.has(trimOuter(cmp.right).toLowerCase()) ||
             (leftConst != null && leftConst > 0xff) ||
-            (rightConst != null && rightConst > 0xff));
+            (rightConst != null && rightConst > 0xff) ||
+            (leftConst == null && (inferIntegerExpressionType(cmp.left, ctx)?.size ?? 0) > 1) ||
+            (rightConst == null && (inferIntegerExpressionType(cmp.right, ctx)?.size ?? 0) > 1) ||
+            mixedCharSignedness(cmp.left, cmp.right, ctx));
         if (wideComparison) {
-            return emitWideRelationalFalseJump(cmp.left, cmp.op, cmp.right, signedComparison, falseLabel, ctx, line);
+            return emitWideRelationalFalseJump(cmp.left, cmp.op, cmp.right, isSignedWordExpr(cmp.left, cmp.right, ctx), falseLabel, ctx, line);
         }
         let out;
         if (signedComparison) {
@@ -5750,7 +5929,7 @@ function emitFunctionCall(name, rawArgs, ctx, line) {
 }
 function transpileSwitchStatement(switchExpr, body, statement, lineOffset, ctx, line) {
     const selectorSize = switchExpressionSize(switchExpr, ctx);
-    const parsed = parseSwitchCases(body, line, ctx.diagnostics, selectorSize);
+    const parsed = parseSwitchCases(body, line, ctx.diagnostics, selectorSize, selectorSize === 1 ? switchSelectorSigned(switchExpr, ctx) : undefined);
     const wide = selectorSize > 1 || parsed.some((item) => item.kind === "case" && item.value != null && item.value > 0xff);
     const longWide = selectorSize > 2 || parsed.some((item) => item.kind === "case" && item.value != null && item.value > 0xffff);
     const tmp = ensureVar(ctx, `__switch_value_${ctx.labelCounter.value++}`, line, longWide ? 4 : wide ? 2 : 1);
@@ -5793,7 +5972,7 @@ function transpileSwitchStatement(switchExpr, body, statement, lineOffset, ctx, 
     out.push(`${endLabel}:`);
     return { code: out, needDelay, needWrite };
 }
-function parseSwitchCases(body, baseLine, diagnostics, selectorSize = 2) {
+function parseSwitchCases(body, baseLine, diagnostics, selectorSize = 2, selectorSigned) {
     const markers = findSwitchMarkers(body, baseLine, diagnostics);
     const seenValues = new Map();
     let seenDefaultLine = null;
@@ -5828,6 +6007,15 @@ function parseSwitchCases(body, baseLine, diagnostics, selectorSize = 2) {
             continue;
         }
         const unsignedValue = value >>> 0;
+        if (selectorSize === 1 && selectorSigned != null) {
+            // A char selector is promoted to int: a case outside its range can never match.
+            const signedValue = value > 0x7fffffff ? value - 0x100000000 : value;
+            if (selectorSigned ? signedValue < -128 || signedValue > 127 : signedValue < 0 || signedValue > 255) {
+                diagnostics.push({ level: "warning", line: baseLine + marker.relativeLine - 1, message: `switch case value ${signedValue} can never match a ${selectorSigned ? "signed" : "unsigned"} char selector.` });
+                parsed.push({ kind: "case", body: itemBody, relativeLine: marker.relativeLine, dispatchable: false });
+                continue;
+            }
+        }
         const normalized = selectorSize >= 4 ? unsignedValue : selectorSize >= 2 ? unsignedValue & 0xffff : unsignedValue & 0xff;
         const previousLine = seenValues.get(normalized);
         const dispatchable = previousLine == null;

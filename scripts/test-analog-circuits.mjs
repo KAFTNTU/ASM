@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createComponent, createEmptyLogicProject, validateProject } from '../web/ui/logicCircuit.js';
 import { evaluateAnalogCircuit, isAnalogKind } from '../web/ui/analogCircuit.js';
+import { runAcFrequencySweep } from '../web/ui/circuitAnalysis.js';
 
 let assertions = 0;
 const ok = (condition, message) => { assert.ok(condition, message); assertions += 1; };
@@ -57,6 +58,42 @@ function fixture() {
   ok(result.converged, 'divider converges');
   near(result.pinVoltages.get(`${r1.id}:2`) ?? NaN, 2.5, 1e-5, 'divider midpoint');
   near(result.componentCurrents.get(r1.id) ?? NaN, 0.0025, 1e-7, 'divider current');
+}
+
+// Small-signal BJT gain must match the local slope of the same DC operating point.
+for (const [kind, sign] of [['A_NPN', 1], ['A_PNP', -1]]) {
+  const { project, circuit, add, connect } = fixture();
+  const ground = add('A_GND');
+  const supply = add('A_VDC');
+  const input = add('A_VDC');
+  const load = add('A_RESISTOR');
+  const transistor = add(kind);
+  Object.assign(transistor.props, { beta: 100, baseResistance: 100 });
+  supply.props.voltage = sign * 8;
+  load.props.resistance = 1000;
+  connect(supply, '-', ground, '1');
+  connect(input, '-', ground, '1');
+  connect(transistor, 'E', ground, '1');
+  connect(supply, '+', load, '1');
+  connect(load, '2', transistor, 'C');
+  connect(input, '+', transistor, 'B');
+  const outputPinKey = `${transistor.id}:C`;
+  for (const bias of [0.72, 0.80]) {
+    const dv = 1e-5;
+    const dc = (offset) => {
+      input.props.voltage = sign * bias + offset;
+      const result = evaluateAnalogCircuit(project, circuit.id);
+      ok(result.converged, `${kind} DC converges at bias ${bias} V`);
+      return result.pinVoltages.get(outputPinKey);
+    };
+    const gainDc = (dc(dv) - dc(-dv)) / (2 * dv);
+    input.props.voltage = sign * bias;
+    const ac = runAcFrequencySweep(project, circuit.id, {
+      sourceComponentId: input.id, outputPinKey, startHz: 10, stopHz: 20, pointsPerDecade: 5,
+    });
+    ok(ac.ok, `${kind} AC sweep succeeds at bias ${bias} V`);
+    near(ac.points[0].magLinear, Math.abs(gainDc), Math.abs(gainDc) * 0.01, `${kind} AC gain matches DC slope at ${bias} V`);
+  }
 }
 
 // Interactive analog switch opens and closes a lamp/resistor branch.

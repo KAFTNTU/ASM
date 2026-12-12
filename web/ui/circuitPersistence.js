@@ -1,5 +1,5 @@
 import { getAnalogDefaults, isAnalogKind } from "./analogCircuit.js";
-import { COMPONENT_LIBRARY, createComponent, createEmptyLogicProject, getComponentPins, } from "./logicCircuit.js";
+import { COMPONENT_LIBRARY, createComponent, createEmptyLogicProject, getComponentPins, isFreeWireEndpoint, } from "./logicCircuit.js";
 export const CIRCUIT_SCHEMA_VERSION = 2;
 const SCHEMA_VERSION_VALUE = CIRCUIT_SCHEMA_VERSION;
 const ADUC_ADC_KIND = "A_ADUC_ADC_IN";
@@ -124,6 +124,30 @@ function makeUniqueWireId(usedIds, basePrefix = "wire") {
     usedIds.add(id);
     return id;
 }
+function hasSubcircuitCycle(circuits) {
+    const incoming = new Map(Object.keys(circuits).map((id) => [id, 0]));
+    for (const circuit of Object.values(circuits)) {
+        for (const component of circuit.components) {
+            const target = component.kind === "CUSTOM" ? component.subcircuitId : undefined;
+            if (target !== undefined && incoming.has(target)) {
+                incoming.set(target, incoming.get(target) + 1);
+            }
+        }
+    }
+    const ready = [...incoming].filter(([, count]) => count === 0).map(([id]) => id);
+    for (let i = 0; i < ready.length; i += 1) {
+        for (const component of circuits[ready[i]].components) {
+            const target = component.kind === "CUSTOM" ? component.subcircuitId : undefined;
+            if (target !== undefined && incoming.has(target)) {
+                const remaining = incoming.get(target) - 1;
+                incoming.set(target, remaining);
+                if (remaining === 0)
+                    ready.push(target);
+            }
+        }
+    }
+    return ready.length !== incoming.size;
+}
 export function parseProjectJsonText(jsonText) {
     if (typeof jsonText !== "string" || !jsonText.trim()) {
         return {
@@ -218,9 +242,13 @@ export function parseAndMigrateProject(raw) {
             errors.push(`Схема «${circuitKey}» має некоректну структуру`);
             continue;
         }
-        const circuitId = typeof rawCircuit.id === "string" && rawCircuit.id.trim() ? rawCircuit.id.trim() : circuitKey;
+        // Navigation and custom-chip references use the dictionary key.
+        const circuitId = circuitKey;
         if (typeof rawCircuit.id !== "string" || !rawCircuit.id.trim()) {
             warnings.push(`Схемі «${circuitKey}» відновлено відсутній ідентифікатор`);
+        }
+        else if (rawCircuit.id !== circuitKey) {
+            warnings.push(`Ідентифікатор схеми «${rawCircuit.id}» узгоджено з ключем «${circuitKey}»`);
         }
         const circuitName = typeof rawCircuit.name === "string" && rawCircuit.name.trim()
             ? rawCircuit.name.trim()
@@ -482,21 +510,25 @@ export function parseAndMigrateProject(raw) {
                 errors.push(`${circuit.name}: провід ${wireId} має некоректні кінці з’єднання`);
                 continue;
             }
-            const fromComp = componentsById.get(rawFrom.componentId);
-            const toComp = componentsById.get(rawTo.componentId);
-            if (!fromComp || !toComp) {
+            const fromEndpoint = rawFrom;
+            const toEndpoint = rawTo;
+            const fromFree = isFreeWireEndpoint(fromEndpoint);
+            const toFree = isFreeWireEndpoint(toEndpoint);
+            const fromComp = fromFree ? undefined : componentsById.get(fromEndpoint.componentId);
+            const toComp = toFree ? undefined : componentsById.get(toEndpoint.componentId);
+            if ((!fromFree && !fromComp) || (!toFree && !toComp)) {
                 errors.push(`${circuit.name}: провід ${wireId} посилається на відсутній елемент`);
                 continue;
             }
-            const sourcePin = resolveComponentPins(fromComp, assembledProject).find((pin) => pin.id === rawFrom.pinId);
-            const destPin = resolveComponentPins(toComp, assembledProject).find((pin) => pin.id === rawTo.pinId);
-            if (!sourcePin) {
+            const sourcePin = fromComp && resolveComponentPins(fromComp, assembledProject).find((pin) => pin.id === rawFrom.pinId);
+            const destPin = toComp && resolveComponentPins(toComp, assembledProject).find((pin) => pin.id === rawTo.pinId);
+            if (!fromFree && !sourcePin) {
                 errors.push(`${circuit.name}: провід ${wireId} має невідомий контакт ${rawFrom.pinId}`);
             }
-            if (!destPin) {
+            if (!toFree && !destPin) {
                 errors.push(`${circuit.name}: провід ${wireId} має невідомий контакт ${rawTo.pinId}`);
             }
-            if (sourcePin && destPin) {
+            if (sourcePin && destPin && fromComp && toComp) {
                 const sourceDomain = sourcePin.domain ?? "digital";
                 const destDomain = destPin.domain ?? "digital";
                 const sourceAnalogPassive = sourcePin.direction === "passive" && sourceDomain !== "digital";
@@ -567,8 +599,16 @@ export function parseAndMigrateProject(raw) {
             }
             const normalizedWire = {
                 id: wireId,
-                from: { componentId: rawFrom.componentId, pinId: rawFrom.pinId },
-                to: { componentId: rawTo.componentId, pinId: rawTo.pinId },
+                from: {
+                    componentId: fromEndpoint.componentId,
+                    pinId: fromEndpoint.pinId,
+                    ...(fromFree ? { freeX: fromEndpoint.freeX, freeY: fromEndpoint.freeY } : {}),
+                },
+                to: {
+                    componentId: toEndpoint.componentId,
+                    pinId: toEndpoint.pinId,
+                    ...(toFree ? { freeX: toEndpoint.freeX, freeY: toEndpoint.freeY } : {}),
+                },
                 ...(color !== undefined ? { color } : {}),
                 ...(mode !== undefined ? { mode } : {}),
                 ...(netName !== undefined ? { netName } : {}),
@@ -576,6 +616,9 @@ export function parseAndMigrateProject(raw) {
             };
             circuit.wires.push(normalizedWire);
         }
+    }
+    if (errors.length === 0 && hasSubcircuitCycle(normalizedCircuits)) {
+        errors.push("У проєкті виявлено циклічне вкладення мікросхем");
     }
     if (errors.length > 0 || !normalizedCircuits[rootCircuitId]) {
         return {
@@ -681,8 +724,10 @@ export function safeLoadProjectFromStorage(storageKey) {
         };
     }
     const backupKey = `${storageKey}.backup`;
+    let backupSaved = false;
     try {
         storage.setItem(backupKey, raw);
+        backupSaved = true;
     }
     catch {
         // Best-effort backup; ignore storage quota/security errors.
@@ -690,7 +735,9 @@ export function safeLoadProjectFromStorage(storageKey) {
     return {
         project: createFreshEmptyProject(),
         recovered: true,
-        warning: `Збережену схему пошкоджено (${parsed.errors[0] ?? "некоректний формат"}). Резервну копію збережено у «${backupKey}», відкрито порожню схему.`,
+        warning: `Збережену схему пошкоджено (${parsed.errors[0] ?? "некоректний формат"}). ` +
+            (backupSaved ? `Резервну копію збережено у «${backupKey}».` : "Не вдалося зберегти резервну копію.") +
+            " Відкрито порожню схему.",
     };
 }
 export function safeSaveProjectToStorage(storageKey, project) {

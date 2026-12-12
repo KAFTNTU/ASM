@@ -6,6 +6,17 @@ const CROSSING_ENDPOINT_MARGIN = 3;
 const T_JUNCTION_MARGIN = 1;
 const POINT_MATCH_EPS = 1;
 const JUNCTION_DEDUP_EPS = 2;
+/** Outward side of a pin in the component's rotated world-space bounds. */
+export function pinExitDirectionFromBounds(pinPos, bounds) {
+    const dx = pinPos.x - (bounds.x + bounds.width / 2);
+    const dy = pinPos.y - (bounds.y + bounds.height / 2);
+    const halfW = Math.max(1, bounds.width / 2);
+    const halfH = Math.max(1, bounds.height / 2);
+    if (Math.abs(dx) / halfW >= Math.abs(dy) / halfH) {
+        return { dx: dx >= 0 ? 1 : -1, dy: 0 };
+    }
+    return { dx: 0, dy: dy >= 0 ? 1 : -1 };
+}
 export function snapToGrid(value, grid = DEFAULT_GRID) {
     const step = Number.isFinite(grid) && grid > 0 ? grid : DEFAULT_GRID;
     return Math.round(value / step) * step;
@@ -35,9 +46,7 @@ export function orthogonalRoutePoints(from, handles, to) {
         points.push({ x: target.x, y: target.y });
         current = target;
     }
-    return points.filter((point, index) => index === 0 ||
-        point.x !== points[index - 1].x ||
-        point.y !== points[index - 1].y);
+    return simplifyOrthogonalPolyline(points);
 }
 export function orthogonalPathFromPoints(points) {
     if (!points.length)
@@ -46,9 +55,9 @@ export function orthogonalPathFromPoints(points) {
     for (let index = 1; index < points.length; index += 1) {
         const previous = points[index - 1];
         const point = points[index];
-        if (point.y === previous.y)
+        if (Math.abs(point.y - previous.y) <= COORD_EPS)
             path += ` H ${point.x}`;
-        else if (point.x === previous.x)
+        else if (Math.abs(point.x - previous.x) <= COORD_EPS)
             path += ` V ${point.y}`;
         else
             path += ` L ${point.x} ${point.y}`;
@@ -61,8 +70,8 @@ export function routeCornerHandles(points) {
         const previous = points[index - 1];
         const point = points[index];
         const next = points[index + 1];
-        const turns = (previous.x === point.x && next.y === point.y) ||
-            (previous.y === point.y && next.x === point.x);
+        const turns = (Math.abs(previous.x - point.x) <= COORD_EPS && Math.abs(next.y - point.y) <= COORD_EPS) ||
+            (Math.abs(previous.y - point.y) <= COORD_EPS && Math.abs(next.x - point.x) <= COORD_EPS);
         if (turns)
             handles.push({ x: point.x, y: point.y });
     }
@@ -132,6 +141,10 @@ function routeBackwardHorizontalToVertical(from, fdx, to, tdy, stub, grid) {
             if (Math.abs(turnX - to.x) <= COORD_EPS) {
                 turnX = (from.x + to.x) / 2;
             }
+            if (dxSpan <= STRAIGHT_ALIGN_EPS) {
+                // Same column: a mid turn would collapse into a straight run through the target body.
+                turnX = stepOutAlongAxis(from.x, fdx, stub, grid);
+            }
         }
         return [
             { x: turnX, y: from.y },
@@ -155,6 +168,10 @@ function routeBackwardHorizontalToVertical(from, fdx, to, tdy, stub, grid) {
             turnY = clampValue(snapToGrid((from.y + to.y) / 2, grid), Math.min(from.y, to.y), Math.max(from.y, to.y));
             if (Math.abs(turnY - to.y) <= COORD_EPS) {
                 turnY = (from.y + to.y) / 2;
+            }
+            if (dySpan <= STRAIGHT_ALIGN_EPS) {
+                // Same row: a mid turn would collapse into a straight run back through the source body.
+                turnY = stepOutAlongAxis(to.y, tdy, stub, grid);
             }
         }
         return [
@@ -207,13 +224,17 @@ function routeSingleBackwardRaw(from, fDir, to, stub, grid) {
         { x: detourX, y: to.y },
     ];
 }
-export function routeWireWithPinDirections(from, to, fromDir, toDir, grid = DEFAULT_GRID) {
+export function routeWireWithPinDirections(from, to, fromDir, toDir, grid = DEFAULT_GRID, context) {
     const step = Number.isFinite(grid) && grid > 0 ? grid : DEFAULT_GRID;
     const stub = Math.max(snapToGrid(step, step) || 20, 20);
     const fDir = normalizePinExitDirection(fromDir);
     const tDir = normalizePinExitDirection(toDir);
     if (!fDir && !tDir) {
-        return defaultWireBendPoints(from, to, step);
+        const base = defaultWireBendPoints(from, to, step);
+        if (!context || (!context.obstacles?.length && !context.existingWires?.length)) {
+            return base;
+        }
+        return selectBestObstacleAwareRoute(from, to, null, null, step, stub, base, context);
     }
     if (Math.hypot(to.x - from.x, to.y - from.y) <= STRAIGHT_ALIGN_EPS) {
         return straightLineBendPoints(from, to, step);
@@ -227,10 +248,14 @@ export function routeWireWithPinDirections(from, to, fromDir, toDir, grid = DEFA
             const minY = Math.min(from.y, to.y);
             const maxY = Math.max(from.y, to.y);
             const midY = clampValue(snapToGrid((from.y + to.y) / 2, step), minY, maxY);
-            return [
+            const straightVertical = [
                 { x: from.x, y: midY },
                 { x: to.x, y: midY },
             ];
+            if (!context || (!context.obstacles?.length && !context.existingWires?.length)) {
+                return straightVertical;
+            }
+            return selectBestObstacleAwareRoute(from, to, fDir, tDir, step, stub, straightVertical, context);
         }
     }
     // Rule 1b (Highest priority): Straight horizontal line when pins share the same horizontal row
@@ -242,10 +267,14 @@ export function routeWireWithPinDirections(from, to, fromDir, toDir, grid = DEFA
             const minX = Math.min(from.x, to.x);
             const maxX = Math.max(from.x, to.x);
             const midX = clampValue(snapToGrid((from.x + to.x) / 2, step), minX, maxX);
-            return [
+            const straightHorizontal = [
                 { x: midX, y: from.y },
                 { x: midX, y: to.y },
             ];
+            if (!context || (!context.obstacles?.length && !context.existingWires?.length)) {
+                return straightHorizontal;
+            }
+            return selectBestObstacleAwareRoute(from, to, fDir, tDir, step, stub, straightHorizontal, context);
         }
     }
     // Rule 2: Clean 1-corner L-route or symmetric 2-corner Z-route when neither pin goes backward
@@ -407,20 +436,568 @@ export function routeWireWithPinDirections(from, to, fromDir, toDir, grid = DEFA
     }
     const routed = simplifyOrthogonalPolyline(orthogonalRoutePoints(from, rawHandles, to));
     const corners = routeCornerHandles(routed);
-    if (corners.length > 0) {
-        return corners;
+    const baseResult = corners.length > 0 ? corners : straightLineBendPoints(from, to, step);
+    if (!context || (!context.obstacles?.length && !context.existingWires?.length)) {
+        return baseResult;
+    }
+    return selectBestObstacleAwareRoute(from, to, fDir, tDir, step, stub, baseResult, context);
+}
+const SEG_BUCKET_SIZE = 64;
+/** Skip empty space on long spans, and never increment an unsafe bucket index. */
+function* segmentBucketsInRange(buckets, first, last) {
+    if (buckets.size === 0 || first > last)
+        return;
+    if (Number.isSafeInteger(first) && Number.isSafeInteger(last) && last - first <= Math.max(8, buckets.size)) {
+        for (let key = first; key <= last; key += 1) {
+            const list = buckets.get(key);
+            if (list)
+                yield list;
+        }
+        return;
+    }
+    for (const [key, list] of buckets) {
+        if (key >= first && key <= last)
+            yield list;
+    }
+}
+function buildSpatialSegIndex(existingWires, from, to, clipMinX = -Infinity, clipMaxX = Infinity, clipMinY = -Infinity, clipMaxY = Infinity) {
+    const horizByYBucket = new Map();
+    const vertByXBucket = new Map();
+    const near = (p, q) => Math.abs(p.x - q.x) <= POINT_MATCH_EPS && Math.abs(p.y - q.y) <= POINT_MATCH_EPS;
+    for (const ew of existingWires ?? []) {
+        const simplified = simplifyOrthogonalPolyline(ew.points);
+        if (simplified.length >= 2) {
+            const s = simplified[0];
+            const e = simplified[simplified.length - 1];
+            if ((near(s, from) && near(e, to)) || (near(s, to) && near(e, from)))
+                continue;
+        }
+        const sameNet = Boolean(ew.sameNet);
+        for (let i = 1; i < simplified.length; i += 1) {
+            const a = simplified[i - 1];
+            const b = simplified[i];
+            if (Math.abs(a.x - b.x) <= COORD_EPS && Math.abs(a.y - b.y) <= COORD_EPS)
+                continue;
+            if (Math.abs(a.y - b.y) <= COORD_EPS) {
+                const minX = Math.min(a.x, b.x);
+                const maxX = Math.max(a.x, b.x);
+                const y = a.y;
+                if (maxX < clipMinX || minX > clipMaxX || y < clipMinY || y > clipMaxY)
+                    continue;
+                const bk = Math.floor(y / SEG_BUCKET_SIZE);
+                let list = horizByYBucket.get(bk);
+                if (!list) {
+                    list = [];
+                    horizByYBucket.set(bk, list);
+                }
+                list.push({ minX, maxX, y, sameNet });
+            }
+            else if (Math.abs(a.x - b.x) <= COORD_EPS) {
+                const x = a.x;
+                const minY = Math.min(a.y, b.y);
+                const maxY = Math.max(a.y, b.y);
+                if (x < clipMinX || x > clipMaxX || maxY < clipMinY || minY > clipMaxY)
+                    continue;
+                const bk = Math.floor(x / SEG_BUCKET_SIZE);
+                let list = vertByXBucket.get(bk);
+                if (!list) {
+                    list = [];
+                    vertByXBucket.set(bk, list);
+                }
+                list.push({ x, minY, maxY, sameNet });
+            }
+        }
+    }
+    return { horizByYBucket, vertByXBucket };
+}
+function evaluateCandidatePolyline(pts, fDir, tDir, obstacles, segIndex, preferenceBonus = 0, cutoffScore = Infinity) {
+    let obstacleHits = 0;
+    let insideObstacleLen = 0;
+    let diffNetOverlapHits = 0;
+    let diffNetOverlapLen = 0;
+    let sameNetOverlapLen = 0;
+    let crossings = 0;
+    let sameNetCrossings = 0;
+    let pinViolations = 0;
+    let totalLen = 0;
+    if (pts.length >= 2) {
+        if (fDir) {
+            const dx0 = pts[1].x - pts[0].x;
+            const dy0 = pts[1].y - pts[0].y;
+            if (dx0 * fDir.dx + dy0 * fDir.dy < -0.5)
+                pinViolations += 1;
+        }
+        if (tDir) {
+            const dxL = pts[pts.length - 2].x - pts[pts.length - 1].x;
+            const dyL = pts[pts.length - 2].y - pts[pts.length - 1].y;
+            if (dxL * tDir.dx + dyL * tDir.dy < -0.5)
+                pinViolations += 1;
+        }
+    }
+    for (let i = 1; i < pts.length; i += 1) {
+        totalLen += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    }
+    const corners = Math.max(0, pts.length - 2);
+    const baseScore = pinViolations * 55000 + corners * 48 + totalLen - preferenceBonus;
+    if (baseScore >= cutoffScore) {
+        return {
+            obstacleHits,
+            insideObstacleLen,
+            diffNetOverlapHits,
+            diffNetOverlapLen,
+            sameNetOverlapLen,
+            crossings,
+            sameNetCrossings,
+            pinViolations,
+            corners,
+            totalLen,
+            score: baseScore,
+        };
+    }
+    for (let i = 1; i < pts.length; i += 1) {
+        const a = pts[i - 1];
+        const b = pts[i];
+        const isHoriz = Math.abs(a.y - b.y) <= COORD_EPS;
+        const isVert = Math.abs(a.x - b.x) <= COORD_EPS;
+        const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+        if (segLen <= COORD_EPS || (!isHoriz && !isVert))
+            continue;
+        const isFirst = i === 1;
+        const isLast = i === pts.length - 1;
+        for (const obs of obstacles) {
+            const ox1 = obs.x;
+            const ox2 = obs.x + obs.width;
+            const oy1 = obs.y;
+            const oy2 = obs.y + obs.height;
+            if (isHoriz) {
+                if (a.y < oy1 - 0.5 || a.y > oy2 + 0.5)
+                    continue;
+                const ovMin = Math.max(Math.min(a.x, b.x), ox1);
+                const ovMax = Math.min(Math.max(a.x, b.x), ox2);
+                const ov = ovMax - ovMin;
+                if (ov <= 0.5)
+                    continue;
+                const allowedStartStub = isFirst &&
+                    ov <= 18 &&
+                    a.x >= ox1 - 2 &&
+                    a.x <= ox2 + 2 &&
+                    a.y >= oy1 - 2 &&
+                    a.y <= oy2 + 2 &&
+                    (b.x < ox1 - 0.5 || b.x > ox2 + 0.5);
+                const allowedEndStub = isLast &&
+                    ov <= 18 &&
+                    b.x >= ox1 - 2 &&
+                    b.x <= ox2 + 2 &&
+                    b.y >= oy1 - 2 &&
+                    b.y <= oy2 + 2 &&
+                    (a.x < ox1 - 0.5 || a.x > ox2 + 0.5);
+                if (!allowedStartStub && !allowedEndStub) {
+                    obstacleHits += 1;
+                    insideObstacleLen += ov;
+                }
+            }
+            else {
+                if (a.x < ox1 - 0.5 || a.x > ox2 + 0.5)
+                    continue;
+                const ovMin = Math.max(Math.min(a.y, b.y), oy1);
+                const ovMax = Math.min(Math.max(a.y, b.y), oy2);
+                const ov = ovMax - ovMin;
+                if (ov <= 0.5)
+                    continue;
+                const allowedStartStub = isFirst &&
+                    ov <= 18 &&
+                    a.x >= ox1 - 2 &&
+                    a.x <= ox2 + 2 &&
+                    a.y >= oy1 - 2 &&
+                    a.y <= oy2 + 2 &&
+                    (b.y < oy1 - 0.5 || b.y > oy2 + 0.5);
+                const allowedEndStub = isLast &&
+                    ov <= 18 &&
+                    b.x >= ox1 - 2 &&
+                    b.x <= ox2 + 2 &&
+                    b.y >= oy1 - 2 &&
+                    b.y <= oy2 + 2 &&
+                    (a.y < oy1 - 0.5 || a.y > oy2 + 0.5);
+                if (!allowedStartStub && !allowedEndStub) {
+                    obstacleHits += 1;
+                    insideObstacleLen += ov;
+                }
+            }
+        }
+        if (baseScore +
+            obstacleHits * 120000 +
+            insideObstacleLen * 1200 +
+            diffNetOverlapHits * 24000 +
+            diffNetOverlapLen * 220 +
+            sameNetOverlapLen * 8 +
+            crossings * 160 +
+            sameNetCrossings * 55 >=
+            cutoffScore) {
+            break;
+        }
+        if (isHoriz) {
+            const minX = Math.min(a.x, b.x);
+            const maxX = Math.max(a.x, b.x);
+            const y = a.y;
+            const yb0 = Math.floor((y - 1.2) / SEG_BUCKET_SIZE);
+            const yb1 = Math.floor((y + 1.2) / SEG_BUCKET_SIZE);
+            for (const hList of segmentBucketsInRange(segIndex.horizByYBucket, yb0, yb1)) {
+                for (const es of hList) {
+                    if (Math.abs(y - es.y) > 1.2)
+                        continue;
+                    const ov = Math.min(maxX, es.maxX) - Math.max(minX, es.minX);
+                    if (ov > 1.5) {
+                        if (es.sameNet)
+                            sameNetOverlapLen += ov;
+                        else {
+                            diffNetOverlapHits += 1;
+                            diffNetOverlapLen += ov;
+                        }
+                    }
+                }
+            }
+            if (maxX - minX > 3) {
+                const xb0 = Math.floor((minX + 1.5) / SEG_BUCKET_SIZE);
+                const xb1 = Math.floor((maxX - 1.5) / SEG_BUCKET_SIZE);
+                for (const vList of segmentBucketsInRange(segIndex.vertByXBucket, xb0, xb1)) {
+                    for (const es of vList) {
+                        if (es.x > minX + 1.5 && es.x < maxX - 1.5 && y > es.minY + 1.5 && y < es.maxY - 1.5) {
+                            if (es.sameNet)
+                                sameNetCrossings += 1;
+                            else
+                                crossings += 1;
+                        }
+                    }
+                }
+            }
+        }
+        else if (isVert) {
+            const x = a.x;
+            const minY = Math.min(a.y, b.y);
+            const maxY = Math.max(a.y, b.y);
+            const xb0 = Math.floor((x - 1.2) / SEG_BUCKET_SIZE);
+            const xb1 = Math.floor((x + 1.2) / SEG_BUCKET_SIZE);
+            for (const vList of segmentBucketsInRange(segIndex.vertByXBucket, xb0, xb1)) {
+                for (const es of vList) {
+                    if (Math.abs(x - es.x) > 1.2)
+                        continue;
+                    const ov = Math.min(maxY, es.maxY) - Math.max(minY, es.minY);
+                    if (ov > 1.5) {
+                        if (es.sameNet)
+                            sameNetOverlapLen += ov;
+                        else {
+                            diffNetOverlapHits += 1;
+                            diffNetOverlapLen += ov;
+                        }
+                    }
+                }
+            }
+            if (maxY - minY > 3) {
+                const yb0 = Math.floor((minY + 1.5) / SEG_BUCKET_SIZE);
+                const yb1 = Math.floor((maxY - 1.5) / SEG_BUCKET_SIZE);
+                for (const hList of segmentBucketsInRange(segIndex.horizByYBucket, yb0, yb1)) {
+                    for (const es of hList) {
+                        if (x > es.minX + 1.5 && x < es.maxX - 1.5 && es.y > minY + 1.5 && es.y < maxY - 1.5) {
+                            if (es.sameNet)
+                                sameNetCrossings += 1;
+                            else
+                                crossings += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (baseScore +
+            obstacleHits * 120000 +
+            insideObstacleLen * 1200 +
+            diffNetOverlapHits * 24000 +
+            diffNetOverlapLen * 220 +
+            sameNetOverlapLen * 8 +
+            crossings * 160 +
+            sameNetCrossings * 55 >=
+            cutoffScore) {
+            break;
+        }
+    }
+    const score = baseScore +
+        obstacleHits * 120000 +
+        insideObstacleLen * 1200 +
+        diffNetOverlapHits * 24000 +
+        diffNetOverlapLen * 220 +
+        sameNetOverlapLen * 8 +
+        crossings * 160 +
+        sameNetCrossings * 55;
+    return {
+        obstacleHits,
+        insideObstacleLen,
+        diffNetOverlapHits,
+        diffNetOverlapLen,
+        sameNetOverlapLen,
+        crossings,
+        sameNetCrossings,
+        pinViolations,
+        corners,
+        totalLen,
+        score,
+    };
+}
+function selectBestObstacleAwareRoute(from, to, fDir, tDir, step, stub, baseHandles, context) {
+    const obstacles = context.obstacles ?? [];
+    const regionPad = 240;
+    const rMinX = Math.min(from.x, to.x) - regionPad;
+    const rMaxX = Math.max(from.x, to.x) + regionPad;
+    const rMinY = Math.min(from.y, to.y) - regionPad;
+    const rMaxY = Math.max(from.y, to.y) + regionPad;
+    const localObstacles = obstacles.filter((o) => o.x + o.width >= rMinX && o.x <= rMaxX && o.y + o.height >= rMinY && o.y <= rMaxY);
+    let clipMinX = rMinX - 60;
+    let clipMaxX = rMaxX + 60;
+    let clipMinY = rMinY - 60;
+    let clipMaxY = rMaxY + 60;
+    for (const obs of localObstacles) {
+        clipMinX = Math.min(clipMinX, obs.x - 60);
+        clipMaxX = Math.max(clipMaxX, obs.x + obs.width + 60);
+        clipMinY = Math.min(clipMinY, obs.y - 60);
+        clipMaxY = Math.max(clipMaxY, obs.y + obs.height + 60);
+    }
+    const segIndex = buildSpatialSegIndex(context.existingWires, from, to, clipMinX, clipMaxX, clipMinY, clipMaxY);
+    const evalObstacles = obstacles.filter((o) => o.x + o.width >= clipMinX && o.x <= clipMaxX && o.y + o.height >= clipMinY && o.y <= clipMaxY);
+    const basePoly = simplifyOrthogonalPolyline(orthogonalRoutePoints(from, baseHandles, to));
+    const baseMetrics = evaluateCandidatePolyline(basePoly, fDir, tDir, evalObstacles, segIndex, 12);
+    if (baseMetrics.obstacleHits === 0 &&
+        baseMetrics.diffNetOverlapHits === 0 &&
+        baseMetrics.sameNetOverlapLen <= 1.5 &&
+        baseMetrics.pinViolations === 0 &&
+        baseMetrics.crossings === 0 &&
+        baseMetrics.sameNetCrossings === 0) {
+        return baseHandles;
+    }
+    const addCoord = (set, v) => {
+        if (Number.isFinite(v))
+            set.add(snapToGrid(v, step));
+    };
+    const ys = new Set();
+    const xs = new Set();
+    addCoord(ys, from.y);
+    addCoord(ys, to.y);
+    addCoord(ys, (from.y + to.y) / 2);
+    addCoord(xs, from.x);
+    addCoord(xs, to.x);
+    addCoord(xs, (from.x + to.x) / 2);
+    const margins = [Math.max(step, 14), Math.max(step * 2, 24), Math.max(step * 3, 34)];
+    let allObsMinX = Infinity;
+    let allObsMaxX = -Infinity;
+    let allObsMinY = Infinity;
+    let allObsMaxY = -Infinity;
+    for (const obs of localObstacles) {
+        allObsMinX = Math.min(allObsMinX, obs.x);
+        allObsMaxX = Math.max(allObsMaxX, obs.x + obs.width);
+        allObsMinY = Math.min(allObsMinY, obs.y);
+        allObsMaxY = Math.max(allObsMaxY, obs.y + obs.height);
+        for (const m of margins) {
+            addCoord(ys, obs.y - m);
+            addCoord(ys, obs.y + obs.height + m);
+            addCoord(xs, obs.x - m);
+            addCoord(xs, obs.x + obs.width + m);
+        }
+    }
+    if (Number.isFinite(allObsMinX)) {
+        addCoord(ys, allObsMinY - 20);
+        addCoord(ys, allObsMaxY + 24);
+        addCoord(xs, allObsMinX - 20);
+        addCoord(xs, allObsMaxX + 20);
+    }
+    const candidateHandlesList = [
+        [{ x: to.x, y: from.y }],
+        [{ x: from.x, y: to.y }],
+    ];
+    for (const cx of xs) {
+        candidateHandlesList.push([
+            { x: cx, y: from.y },
+            { x: cx, y: to.y },
+        ]);
+    }
+    for (const cy of ys) {
+        candidateHandlesList.push([
+            { x: from.x, y: cy },
+            { x: to.x, y: cy },
+        ]);
+    }
+    const stubDistances = Array.from(new Set([Math.max(step, 10), stub, stub + step]));
+    const exitPoints = [{ x: from.x, y: from.y }];
+    const entryPoints = [{ x: to.x, y: to.y }];
+    if (fDir) {
+        for (const d of stubDistances) {
+            exitPoints.push(fDir.dx !== 0
+                ? { x: stepOutAlongAxis(from.x, fDir.dx, d, step), y: from.y }
+                : { x: from.x, y: stepOutAlongAxis(from.y, fDir.dy, d, step) });
+        }
+    }
+    if (tDir) {
+        for (const d of stubDistances) {
+            entryPoints.push(tDir.dx !== 0
+                ? { x: stepOutAlongAxis(to.x, tDir.dx, d, step), y: to.y }
+                : { x: to.x, y: stepOutAlongAxis(to.y, tDir.dy, d, step) });
+        }
+    }
+    // Also include obstacle clearance columns/rows when routing straight out of facing pins around a middle obstacle.
+    for (const obs of localObstacles) {
+        const clearL = snapToGrid(obs.x - Math.max(step, 14), step);
+        const clearR = snapToGrid(obs.x + obs.width + Math.max(step, 14), step);
+        const clearT = snapToGrid(obs.y - Math.max(step, 14), step);
+        const clearB = snapToGrid(obs.y + obs.height + Math.max(step, 20), step);
+        if (!fDir || fDir.dx === 0 || (clearL - from.x) * fDir.dx > 0)
+            exitPoints.push({ x: clearL, y: from.y });
+        if (!fDir || fDir.dx === 0 || (clearR - from.x) * fDir.dx > 0)
+            exitPoints.push({ x: clearR, y: from.y });
+        if (!fDir || fDir.dy === 0 || (clearT - from.y) * fDir.dy > 0)
+            exitPoints.push({ x: from.x, y: clearT });
+        if (!fDir || fDir.dy === 0 || (clearB - from.y) * fDir.dy > 0)
+            exitPoints.push({ x: from.x, y: clearB });
+        if (!tDir || tDir.dx === 0 || (clearL - to.x) * tDir.dx > 0)
+            entryPoints.push({ x: clearL, y: to.y });
+        if (!tDir || tDir.dx === 0 || (clearR - to.x) * tDir.dx > 0)
+            entryPoints.push({ x: clearR, y: to.y });
+        if (!tDir || tDir.dy === 0 || (clearT - to.y) * tDir.dy > 0)
+            entryPoints.push({ x: to.x, y: clearT });
+        if (!tDir || tDir.dy === 0 || (clearB - to.y) * tDir.dy > 0)
+            entryPoints.push({ x: to.x, y: clearB });
+    }
+    // Deduplicate exit & entry points
+    const dedupPts = (arr) => {
+        const out = [];
+        for (const p of arr) {
+            if (!out.some((u) => Math.abs(u.x - p.x) <= COORD_EPS && Math.abs(u.y - p.y) <= COORD_EPS)) {
+                out.push(p);
+            }
+        }
+        return out.slice(0, 8);
+    };
+    const uniqueExits = dedupPts(exitPoints);
+    const uniqueEntries = dedupPts(entryPoints);
+    for (const ex of uniqueExits) {
+        for (const en of uniqueEntries) {
+            candidateHandlesList.push([ex, { x: en.x, y: ex.y }, en]);
+            candidateHandlesList.push([ex, { x: ex.x, y: en.y }, en]);
+            for (const cy of ys) {
+                candidateHandlesList.push([ex, { x: ex.x, y: cy }, { x: en.x, y: cy }, en]);
+            }
+            for (const cx of xs) {
+                candidateHandlesList.push([ex, { x: cx, y: ex.y }, { x: cx, y: en.y }, en]);
+            }
+        }
+    }
+    let bestPoly = basePoly;
+    let bestScore = baseMetrics.score;
+    const seenPolyKeys = new Set();
+    const polyKey = (pts) => {
+        let s = "";
+        for (let i = 0; i < pts.length; i += 1) {
+            s += `${Math.round(pts[i].x * 2)},${Math.round(pts[i].y * 2)};`;
+        }
+        return s;
+    };
+    seenPolyKeys.add(polyKey(basePoly));
+    // Cap corridor candidate lines when dozens of components cluster locally, keeping the closest lines to [from, to].
+    const midRefX = (from.x + to.x) / 2;
+    const midRefY = (from.y + to.y) / 2;
+    const cappedXs = xs.size <= 24 ? Array.from(xs) : Array.from(xs).sort((a, b) => Math.abs(a - midRefX) - Math.abs(b - midRefX)).slice(0, 24);
+    const cappedYs = ys.size <= 24 ? Array.from(ys) : Array.from(ys).sort((a, b) => Math.abs(a - midRefY) - Math.abs(b - midRefY)).slice(0, 24);
+    candidateHandlesList.length = 0;
+    candidateHandlesList.push([{ x: to.x, y: from.y }], [{ x: from.x, y: to.y }]);
+    for (const cx of cappedXs) {
+        candidateHandlesList.push([{ x: cx, y: from.y }, { x: cx, y: to.y }]);
+    }
+    for (const cy of cappedYs) {
+        candidateHandlesList.push([{ x: from.x, y: cy }, { x: to.x, y: cy }]);
+    }
+    for (const ex of uniqueExits) {
+        for (const en of uniqueEntries) {
+            candidateHandlesList.push([ex, { x: en.x, y: ex.y }, en]);
+            candidateHandlesList.push([ex, { x: ex.x, y: en.y }, en]);
+            for (const cy of cappedYs) {
+                candidateHandlesList.push([ex, { x: ex.x, y: cy }, { x: en.x, y: cy }, en]);
+            }
+            for (const cx of cappedXs) {
+                candidateHandlesList.push([ex, { x: cx, y: ex.y }, { x: cx, y: en.y }, en]);
+            }
+        }
+    }
+    for (const candHandles of candidateHandlesList) {
+        const poly = simplifyOrthogonalPolyline(orthogonalRoutePoints(from, candHandles, to));
+        if (poly.length < 2)
+            continue;
+        const key = polyKey(poly);
+        if (seenPolyKeys.has(key))
+            continue;
+        seenPolyKeys.add(key);
+        const metrics = evaluateCandidatePolyline(poly, fDir, tDir, evalObstacles, segIndex, 0, bestScore);
+        if (metrics.score < bestScore) {
+            bestScore = metrics.score;
+            bestPoly = poly;
+        }
+    }
+    const bestCorners = routeCornerHandles(bestPoly);
+    if (bestCorners.length > 0) {
+        return bestCorners;
     }
     return straightLineBendPoints(from, to, step);
 }
-export function routeLiveWirePreview(from, pendingBends, cursor, grid = STANDARD_GRID_UNITS, snappedTargetPin, fromDir, toDir) {
+export function alignManualBendsToPins(from, bends, to, grid = STANDARD_GRID_UNITS) {
+    if (!Array.isArray(bends) || bends.length === 0)
+        return [];
+    const step = Number.isFinite(grid) && grid > 0 ? grid : STANDARD_GRID_UNITS;
+    const tol = Math.max(5, step * 0.6);
+    const adjusted = bends.map((pt) => ({ x: pt.x, y: pt.y }));
+    const first = adjusted[0];
+    const prevFirstX = first.x;
+    const prevFirstY = first.y;
+    if (Math.abs(first.x - from.x) <= tol && Math.abs(first.y - from.y) > 8) {
+        first.x = from.x;
+        if (adjusted.length >= 2 &&
+            Math.abs(adjusted[1].x - prevFirstX) <= COORD_EPS &&
+            !(adjusted.length === 2 && Math.abs(adjusted[1].x - to.x) <= COORD_EPS)) {
+            adjusted[1].x = from.x;
+        }
+    }
+    else if (Math.abs(first.y - from.y) <= tol && Math.abs(first.x - from.x) > 8) {
+        first.y = from.y;
+        if (adjusted.length >= 2 &&
+            Math.abs(adjusted[1].y - prevFirstY) <= COORD_EPS &&
+            !(adjusted.length === 2 && Math.abs(adjusted[1].y - to.y) <= COORD_EPS)) {
+            adjusted[1].y = from.y;
+        }
+    }
+    const last = adjusted[adjusted.length - 1];
+    const prevLastX = last.x;
+    const prevLastY = last.y;
+    if (Math.abs(last.x - to.x) <= tol && Math.abs(last.y - to.y) > 8) {
+        last.x = to.x;
+        if (adjusted.length >= 2 &&
+            Math.abs(adjusted[adjusted.length - 2].x - prevLastX) <= COORD_EPS &&
+            !(adjusted.length === 2 && Math.abs(adjusted[0].x - from.x) <= COORD_EPS)) {
+            adjusted[adjusted.length - 2].x = to.x;
+        }
+    }
+    else if (Math.abs(last.y - to.y) <= tol && Math.abs(last.x - to.x) > 8) {
+        last.y = to.y;
+        if (adjusted.length >= 2 &&
+            Math.abs(adjusted[adjusted.length - 2].y - prevLastY) <= COORD_EPS &&
+            !(adjusted.length === 2 && Math.abs(adjusted[0].y - from.y) <= COORD_EPS)) {
+            adjusted[adjusted.length - 2].y = to.y;
+        }
+    }
+    return adjusted;
+}
+export function routeLiveWirePreview(from, pendingBends, cursor, grid = STANDARD_GRID_UNITS, snappedTargetPin, fromDir, toDir, context) {
     const step = Number.isFinite(grid) && grid > 0 ? grid : STANDARD_GRID_UNITS;
     const safeBends = Array.isArray(pendingBends) ? pendingBends : [];
     if (snappedTargetPin) {
         if (safeBends.length === 0) {
-            const bends = routeWireWithPinDirections(from, snappedTargetPin, fromDir, toDir, step);
-            return simplifyOrthogonalPolyline(orthogonalRoutePoints(from, bends, snappedTargetPin));
+            const bends = routeWireWithPinDirections(from, snappedTargetPin, fromDir, toDir, step, context);
+            return orthogonalRoutePoints(from, bends, snappedTargetPin);
         }
-        return simplifyOrthogonalPolyline(orthogonalRoutePoints(from, safeBends, snappedTargetPin));
+        const aligned = alignManualBendsToPins(from, safeBends, snappedTargetPin, step);
+        return orthogonalRoutePoints(from, aligned, snappedTargetPin);
     }
     const anchor = safeBends.length > 0 ? safeBends[safeBends.length - 1] : from;
     const prefixPoints = safeBends.length > 0
@@ -436,12 +1013,19 @@ export function routeLiveWirePreview(from, pendingBends, cursor, grid = STANDARD
         ty = anchor.y;
     }
     else {
-        if (rawDy <= alignTol && (rawDx > alignTol || rawDy <= rawDx)) {
+        if ((rawDy <= alignTol && (rawDx > alignTol || rawDy <= rawDx)) || (Math.abs(ty - anchor.y) < 5 && rawDx > alignTol)) {
             ty = anchor.y;
         }
-        if (rawDx <= alignTol && (rawDy > alignTol || rawDx < rawDy)) {
+        if ((rawDx <= alignTol && (rawDy > alignTol || rawDx < rawDy)) || (Math.abs(tx - anchor.x) < 5 && rawDy > alignTol)) {
             tx = anchor.x;
         }
+    }
+    if (safeBends.length === 0 &&
+        context &&
+        ((context.obstacles && context.obstacles.length > 0) || (context.existingWires && context.existingWires.length > 0)) &&
+        Math.hypot(tx - from.x, ty - from.y) > 6) {
+        const bends = routeWireWithPinDirections(from, { x: tx, y: ty }, fromDir, null, step, context);
+        return orthogonalRoutePoints(from, bends, { x: tx, y: ty });
     }
     if (Math.abs(tx - anchor.x) <= COORD_EPS || Math.abs(ty - anchor.y) <= COORD_EPS) {
         return simplifyOrthogonalPolyline([...prefixPoints, { x: tx, y: ty }]);
@@ -480,6 +1064,7 @@ function pointListsMatchWithin(a, b, tolerance) {
 export function isAutoDefaultBendPoints(bendPoints, from, to, grid = DEFAULT_GRID, fromDir, toDir) {
     if (!bendPoints || bendPoints.length === 0)
         return true;
+    const actualCorners = routeCornerHandles(orthogonalRoutePoints(from, bendPoints, to));
     const defaults = defaultWireBendPoints(from, to, grid);
     if (pointListsMatchWithin(bendPoints, defaults, POINT_MATCH_EPS))
         return true;
@@ -487,7 +1072,11 @@ export function isAutoDefaultBendPoints(bendPoints, from, to, grid = DEFAULT_GRI
     if (defaultCorners.length > 0 && pointListsMatchWithin(bendPoints, defaultCorners, POINT_MATCH_EPS)) {
         return true;
     }
-    if (normalizePinExitDirection(fromDir) || normalizePinExitDirection(toDir)) {
+    const hasPinDirs = Boolean(normalizePinExitDirection(fromDir) || normalizePinExitDirection(toDir));
+    if (!hasPinDirs && actualCorners.length === 0 && defaultCorners.length === 0) {
+        return true;
+    }
+    if (hasPinDirs) {
         const directed = routeWireWithPinDirections(from, to, fromDir, toDir, grid);
         if (pointListsMatchWithin(bendPoints, directed, POINT_MATCH_EPS))
             return true;
@@ -495,10 +1084,7 @@ export function isAutoDefaultBendPoints(bendPoints, from, to, grid = DEFAULT_GRI
         if (directedCorners.length > 0 && pointListsMatchWithin(bendPoints, directedCorners, POINT_MATCH_EPS)) {
             return true;
         }
-        if (directedCorners.length === 0 &&
-            directed.length > 0 &&
-            bendPoints.length === 1 &&
-            pointListsMatchWithin(bendPoints, [directed[0]], POINT_MATCH_EPS)) {
+        if (actualCorners.length === 0 && directedCorners.length === 0) {
             return true;
         }
     }
@@ -594,6 +1180,32 @@ const HEX_WIRE_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 function compareLexicographic(a, b) {
     return a < b ? -1 : a > b ? 1 : 0;
 }
+function findPaletteColorIndex(hex) {
+    const lower = hex.trim().toLowerCase();
+    for (let i = 0; i < SCHEMATIC_NET_WIRE_PALETTE_LIGHT.length; i += 1) {
+        if (SCHEMATIC_NET_WIRE_PALETTE_LIGHT[i].toLowerCase() === lower)
+            return i;
+    }
+    for (let i = 0; i < SCHEMATIC_NET_WIRE_PALETTE_DARK.length; i += 1) {
+        if (SCHEMATIC_NET_WIRE_PALETTE_DARK[i].toLowerCase() === lower)
+            return i;
+    }
+    return -1;
+}
+export function adaptWireColorForTheme(hex, isDarkTheme) {
+    const trimmed = hex.trim();
+    if (!HEX_WIRE_COLOR_RE.test(trimmed))
+        return trimmed;
+    const idx = findPaletteColorIndex(trimmed);
+    if (idx >= 0) {
+        return isDarkTheme ? SCHEMATIC_NET_WIRE_PALETTE_DARK[idx] : SCHEMATIC_NET_WIRE_PALETTE_LIGHT[idx];
+    }
+    const lower = trimmed.toLowerCase();
+    if (lower === "#1f2937" || lower === "#94a3b8") {
+        return isDarkTheme ? "#94a3b8" : "#1f2937";
+    }
+    return lower;
+}
 export function assignDistinctNetWireColors(circuit, wireNetIds, isDarkTheme = false) {
     const netColors = new Map();
     if (!circuit || !Array.isArray(circuit.wires) || circuit.wires.length === 0) {
@@ -642,10 +1254,13 @@ export function assignDistinctNetWireColors(circuit, wireNetIds, isDarkTheme = f
                 bucket.isGround = true;
             }
         }
-        if (!bucket.explicitColor && typeof wire.color === "string") {
+        if (typeof wire.color === "string") {
             const trimmedColor = wire.color.trim();
             if (HEX_WIRE_COLOR_RE.test(trimmedColor)) {
-                bucket.explicitColor = trimmedColor.toLowerCase();
+                const adapted = adaptWireColorForTheme(trimmedColor, isDarkTheme);
+                if (!bucket.explicitColor) {
+                    bucket.explicitColor = adapted;
+                }
             }
         }
     }
@@ -703,33 +1318,201 @@ export function assignDistinctNetWireColors(circuit, wireNetIds, isDarkTheme = f
     }
     return netColors;
 }
-function simplifyOrthogonalPolyline(points) {
-    const deduped = [];
-    for (const point of points) {
-        const prev = deduped[deduped.length - 1];
-        if (!prev || Math.abs(point.x - prev.x) > COORD_EPS || Math.abs(point.y - prev.y) > COORD_EPS) {
-            deduped.push({ x: point.x, y: point.y });
+export function captureNetWireMembership(circuit) {
+    stabilizeCircuitNetWireColors(circuit);
+    const membership = new Map();
+    if (!circuit || !Array.isArray(circuit.wires) || circuit.wires.length === 0) {
+        return membership;
+    }
+    const wireNetIds = computeWireNetIds(circuit);
+    for (const wire of circuit.wires) {
+        if (wire.mode === "air")
+            continue;
+        const netId = wireNetIds.get(wire.id) ?? wire.id;
+        let set = membership.get(netId);
+        if (!set) {
+            set = new Set();
+            membership.set(netId, set);
+        }
+        set.add(wire.id);
+    }
+    return membership;
+}
+export function stabilizeCircuitNetWireColors(circuit, previousMembership) {
+    if (!circuit || !Array.isArray(circuit.wires) || circuit.wires.length === 0) {
+        return;
+    }
+    const wireNetIds = computeWireNetIds(circuit);
+    const componentById = new Map();
+    if (Array.isArray(circuit.components)) {
+        for (const comp of circuit.components) {
+            if (comp)
+                componentById.set(comp.id, comp);
         }
     }
-    if (deduped.length <= 2)
-        return deduped;
-    const simplified = [deduped[0]];
-    for (let index = 1; index < deduped.length - 1; index += 1) {
-        const prev = simplified[simplified.length - 1];
-        const curr = deduped[index];
-        const next = deduped[index + 1];
-        const sameHorizontal = Math.abs(prev.y - curr.y) <= COORD_EPS &&
-            Math.abs(curr.y - next.y) <= COORD_EPS &&
-            (curr.x - prev.x) * (next.x - curr.x) >= 0;
-        const sameVertical = Math.abs(prev.x - curr.x) <= COORD_EPS &&
-            Math.abs(curr.x - next.x) <= COORD_EPS &&
-            (curr.y - prev.y) * (next.y - curr.y) >= 0;
-        if (!sameHorizontal && !sameVertical) {
-            simplified.push(curr);
+    const buckets = new Map();
+    for (const wire of circuit.wires) {
+        if (wire.mode === "air")
+            continue;
+        const netId = wireNetIds.get(wire.id) ?? wire.id;
+        let bucket = buckets.get(netId);
+        if (!bucket) {
+            bucket = {
+                netId,
+                wires: [],
+                isGround: false,
+                minPinKey: "",
+                resolvedColor: null,
+            };
+            buckets.set(netId, bucket);
+        }
+        bucket.wires.push(wire);
+        const fromKey = `${wire.from.componentId}:${wire.from.pinId}`;
+        const toKey = `${wire.to.componentId}:${wire.to.pinId}`;
+        if (!bucket.minPinKey || compareLexicographic(fromKey, bucket.minPinKey) < 0) {
+            bucket.minPinKey = fromKey;
+        }
+        if (!bucket.minPinKey || compareLexicographic(toKey, bucket.minPinKey) < 0) {
+            bucket.minPinKey = toKey;
+        }
+        const fromComp = componentById.get(wire.from.componentId);
+        const toComp = componentById.get(wire.to.componentId);
+        if (fromComp?.kind === "A_GND" ||
+            fromComp?.kind === "CONST0" ||
+            toComp?.kind === "A_GND" ||
+            toComp?.kind === "CONST0") {
+            bucket.isGround = true;
+        }
+        if (typeof wire.netName === "string" && GROUND_NET_NAMES.has(wire.netName.trim().toUpperCase())) {
+            bucket.isGround = true;
         }
     }
-    simplified.push(deduped[deduped.length - 1]);
-    return simplified;
+    // If a deletion split a single previous node into 2+ disconnected sub-nodes,
+    // keep the original color on the largest sub-node and assign fresh node colors to the split-off stub(s).
+    if (previousMembership && previousMembership.size > 0) {
+        for (const oldWireIds of previousMembership.values()) {
+            const splitSubBuckets = [];
+            for (const bucket of buckets.values()) {
+                if (bucket.isGround)
+                    continue;
+                if (bucket.wires.some((w) => oldWireIds.has(w.id))) {
+                    splitSubBuckets.push(bucket);
+                }
+            }
+            if (splitSubBuckets.length >= 2) {
+                splitSubBuckets.sort((a, b) => b.wires.length - a.wires.length ||
+                    compareLexicographic(a.minPinKey, b.minPinKey) ||
+                    compareLexicographic(a.netId, b.netId));
+                for (let i = 1; i < splitSubBuckets.length; i += 1) {
+                    for (const w of splitSubBuckets[i].wires) {
+                        w.color = undefined;
+                    }
+                }
+            }
+        }
+    }
+    const usedCanonicalColors = new Set();
+    const uncoloredBuckets = [];
+    for (const bucket of buckets.values()) {
+        if (bucket.isGround) {
+            for (const w of bucket.wires) {
+                w.color = undefined;
+            }
+            continue;
+        }
+        const colorCounts = new Map();
+        for (const w of bucket.wires) {
+            if (typeof w.color !== "string")
+                continue;
+            const trimmed = w.color.trim();
+            if (!HEX_WIRE_COLOR_RE.test(trimmed))
+                continue;
+            const canonical = adaptWireColorForTheme(trimmed, false);
+            colorCounts.set(canonical, (colorCounts.get(canonical) ?? 0) + 1);
+        }
+        if (colorCounts.size > 0) {
+            let bestColor = "";
+            let bestCount = -1;
+            for (const [col, count] of colorCounts.entries()) {
+                if (count > bestCount) {
+                    bestCount = count;
+                    bestColor = col;
+                }
+            }
+            bucket.resolvedColor = bestColor;
+            usedCanonicalColors.add(bestColor.toLowerCase());
+            for (const w of bucket.wires) {
+                w.color = bestColor;
+            }
+        }
+        else {
+            uncoloredBuckets.push(bucket);
+        }
+    }
+    if (uncoloredBuckets.length === 0)
+        return;
+    uncoloredBuckets.sort((a, b) => compareLexicographic(a.minPinKey, b.minPinKey) || compareLexicographic(a.netId, b.netId));
+    const palette = SCHEMATIC_NET_WIRE_PALETTE_LIGHT;
+    let fallbackCycleIdx = 0;
+    for (const bucket of uncoloredBuckets) {
+        let chosen = "";
+        for (let i = 0; i < palette.length; i += 1) {
+            const candidate = palette[i];
+            if (!usedCanonicalColors.has(candidate.toLowerCase())) {
+                chosen = candidate;
+                break;
+            }
+        }
+        if (!chosen) {
+            usedCanonicalColors.clear();
+            chosen = palette[fallbackCycleIdx % palette.length];
+            fallbackCycleIdx += 1;
+        }
+        bucket.resolvedColor = chosen;
+        usedCanonicalColors.add(chosen.toLowerCase());
+        for (const w of bucket.wires) {
+            w.color = chosen;
+        }
+    }
+}
+export function simplifyOrthogonalPolyline(points) {
+    if (!Array.isArray(points) || points.length === 0)
+        return [];
+    const out = [];
+    for (const raw of points) {
+        let c = { x: raw.x, y: raw.y };
+        if (out.length > 0) {
+            const top = out[out.length - 1];
+            if (Math.abs(c.x - top.x) <= COORD_EPS && Math.abs(c.y - top.y) <= COORD_EPS) {
+                continue;
+            }
+        }
+        let skipPush = false;
+        while (out.length >= 2) {
+            const a = out[out.length - 2];
+            const b = out[out.length - 1];
+            const sameHorizontal = Math.abs(a.y - b.y) <= COORD_EPS && Math.abs(b.y - c.y) <= COORD_EPS;
+            const sameVertical = Math.abs(a.x - b.x) <= COORD_EPS && Math.abs(b.x - c.x) <= COORD_EPS;
+            if (!sameHorizontal && !sameVertical) {
+                break;
+            }
+            out.pop();
+            if (Math.abs(a.x - c.x) <= COORD_EPS && Math.abs(a.y - c.y) <= COORD_EPS) {
+                skipPush = true;
+                break;
+            }
+            if (sameHorizontal && a.y !== c.y) {
+                c = { x: c.x, y: a.y };
+            }
+            else if (sameVertical && a.x !== c.x) {
+                c = { x: a.x, y: c.y };
+            }
+        }
+        if (!skipPush) {
+            out.push(c);
+        }
+    }
+    return out;
 }
 function extractWireSegments(wireId, netId, points) {
     const segments = [];
@@ -903,29 +1686,45 @@ export function detectWireCrossingsAndJunctions(wires) {
                 verticalSegments.push(segment);
         }
     }
-    // 1. Crossings (different nets) and same-net crossing junctions (c).
+    // 1. Crossings (different nets) and same-net crossing junctions (c) using 64px X-buckets.
+    const vertBuckets = new Map();
+    for (const v of verticalSegments) {
+        const bk = Math.floor(v.x1 / SEG_BUCKET_SIZE);
+        let list = vertBuckets.get(bk);
+        if (!list) {
+            list = [];
+            vertBuckets.set(bk, list);
+        }
+        list.push(v);
+    }
     for (const h of horizontalSegments) {
         const hMinX = Math.min(h.x1, h.x2);
         const hMaxX = Math.max(h.x1, h.x2);
+        if (hMaxX - hMinX <= CROSSING_ENDPOINT_MARGIN * 2)
+            continue;
         const hy = h.y1;
-        for (const v of verticalSegments) {
-            const vx = v.x1;
-            const vMinY = Math.min(v.y1, v.y2);
-            const vMaxY = Math.max(v.y1, v.y2);
-            if (vx > hMinX + CROSSING_ENDPOINT_MARGIN &&
-                vx < hMaxX - CROSSING_ENDPOINT_MARGIN &&
-                hy > vMinY + CROSSING_ENDPOINT_MARGIN &&
-                hy < vMaxY - CROSSING_ENDPOINT_MARGIN) {
-                if (h.netId !== v.netId) {
-                    let list = crossingsByWire.get(h.wireId);
-                    if (!list) {
-                        list = [];
-                        crossingsByWire.set(h.wireId, list);
+        const b0 = Math.floor((hMinX + CROSSING_ENDPOINT_MARGIN) / SEG_BUCKET_SIZE);
+        const b1 = Math.floor((hMaxX - CROSSING_ENDPOINT_MARGIN) / SEG_BUCKET_SIZE);
+        for (const bucket of segmentBucketsInRange(vertBuckets, b0, b1)) {
+            for (const v of bucket) {
+                const vx = v.x1;
+                const vMinY = Math.min(v.y1, v.y2);
+                const vMaxY = Math.max(v.y1, v.y2);
+                if (vx > hMinX + CROSSING_ENDPOINT_MARGIN &&
+                    vx < hMaxX - CROSSING_ENDPOINT_MARGIN &&
+                    hy > vMinY + CROSSING_ENDPOINT_MARGIN &&
+                    hy < vMaxY - CROSSING_ENDPOINT_MARGIN) {
+                    if (h.netId !== v.netId) {
+                        let list = crossingsByWire.get(h.wireId);
+                        if (!list) {
+                            list = [];
+                            crossingsByWire.set(h.wireId, list);
+                        }
+                        addPointDedup(list, { x: vx, y: hy }, POINT_MATCH_EPS);
                     }
-                    addPointDedup(list, { x: vx, y: hy }, POINT_MATCH_EPS);
-                }
-                else {
-                    addJunctionDedup(junctions, { x: vx, y: hy, netId: h.netId }, JUNCTION_DEDUP_EPS);
+                    else {
+                        addJunctionDedup(junctions, { x: vx, y: hy, netId: h.netId }, JUNCTION_DEDUP_EPS);
+                    }
                 }
             }
         }

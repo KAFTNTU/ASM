@@ -10,13 +10,12 @@ import {
   createComponent,
   createEmptyLogicProject,
   evaluateCircuit,
-  getComponentBaseSize,
+  getComponentBounds,
   getComponentPins,
-  getComponentSize,
-  getPinDirectionVector,
   getPinPosition,
-  normalizeRotation,
 } from "../web/ui/logicCircuit.js";
+import { pinExitDirectionFromBounds } from "../web/ui/circuitGeometry.js";
+import { parseAndMigrateProject } from "../web/ui/circuitPersistence.js";
 
 let assertions = 0;
 const eq = (actual, expected, message) => { assert.deepEqual(actual, expected, message); assertions += 1; };
@@ -27,31 +26,43 @@ const near = (actual, expected, tolerance, message) => {
   assertions += 1;
 };
 
-// --- normalizeRotation clamps anything to the four legal steps -------------
-eq(normalizeRotation(undefined), 0, "missing rotation defaults to 0");
-eq(normalizeRotation(0), 0, "0 stays 0");
-eq(normalizeRotation(90), 90, "90 stays 90");
-eq(normalizeRotation(360), 0, "360 wraps to 0");
-eq(normalizeRotation(450), 90, "450 wraps to 90");
-eq(normalizeRotation(-90), 270, "negative rotation wraps forward");
-eq(normalizeRotation(-450), 270, "large negative rotation wraps forward");
+// --- Persistence accepts the four legal quarter turns ----------------------
+{
+  const saved = createEmptyLogicProject();
+  const circuit = saved.circuits[saved.rootCircuitId];
+  for (const rotation of [undefined, 0, 90, 180, 270, -90, 45, 360]) {
+    const gate = createComponent("AND", 100, 100);
+    gate.rotation = rotation;
+    circuit.components.push(gate);
+  }
+  const loaded = parseAndMigrateProject(saved);
+  eq(loaded.errors, [], "invalid legacy rotations can be recovered");
+  eq(loaded.project.circuits[saved.rootCircuitId].components.map((gate) => gate.rotation ?? 0),
+    [0, 0, 90, 180, 270, 0, 0, 0], "valid rotations persist and invalid rotations reset");
+  eq(loaded.warnings.length, 3, "invalid stored rotations are reported");
+}
 
 const project = createEmptyLogicProject();
 
 // --- Bounding box swaps axes on the quarter turns ---------------------------
 {
   const gate = createComponent("AND", 100, 100);
-  const base = getComponentBaseSize(gate, project);
+  const base = getComponentBounds(gate, project);
   ok(base.width !== base.height, "AND gate body is not square, so the swap is observable");
 
   gate.rotation = 0;
-  eq(getComponentSize(gate, project), base, "0 degrees keeps the base size");
+  eq(getComponentBounds(gate, project), base, "0 degrees keeps the base bounds");
   gate.rotation = 180;
-  eq(getComponentSize(gate, project), base, "180 degrees keeps the base size");
-  gate.rotation = 90;
-  eq(getComponentSize(gate, project), { width: base.height, height: base.width }, "90 degrees swaps the axes");
-  gate.rotation = 270;
-  eq(getComponentSize(gate, project), { width: base.height, height: base.width }, "270 degrees swaps the axes");
+  eq(getComponentBounds(gate, project), base, "180 degrees keeps the base bounds");
+  for (const rotation of [90, 270]) {
+    gate.rotation = rotation;
+    eq(getComponentBounds(gate, project), {
+      x: base.x + (base.width - base.height) / 2,
+      y: base.y + (base.height - base.width) / 2,
+      width: base.height,
+      height: base.width,
+    }, `${rotation} degrees swaps the axes without moving the center`);
+  }
 }
 
 // --- Pins stay inside the bounding box at every rotation --------------------
@@ -59,11 +70,11 @@ for (const kind of ["AND", "OR", "NOT", "TRISTATE", "DFF", "MUX4", "SEVEN_SEG"])
   for (const rotation of [0, 90, 180, 270]) {
     const component = createComponent(kind, 200, 140);
     component.rotation = rotation;
-    const size = getComponentSize(component, project);
+    const bounds = getComponentBounds(component, project);
     for (const pin of getComponentPins(component, project)) {
       const point = getPinPosition(component, pin.id, project);
-      const insideX = point.x >= component.x - 0.01 && point.x <= component.x + size.width + 0.01;
-      const insideY = point.y >= component.y - 0.01 && point.y <= component.y + size.height + 0.01;
+      const insideX = point.x >= bounds.x - 0.01 && point.x <= bounds.x + bounds.width + 0.01;
+      const insideY = point.y >= bounds.y - 0.01 && point.y <= bounds.y + bounds.height + 0.01;
       ok(insideX && insideY, `${kind} @${rotation}: pin ${pin.id} stays within the bounding box`);
     }
   }
@@ -83,24 +94,26 @@ for (const rotation of [0, 90, 180, 270]) {
   const gate = createComponent("AND", 0, 0);
   const inputId = getComponentPins(gate, project).find((pin) => pin.direction === "input").id;
   const outputId = getComponentPins(gate, project).find((pin) => pin.direction === "output").id;
+  const direction = (pinId) => pinExitDirectionFromBounds(
+    getPinPosition(gate, pinId, project), getComponentBounds(gate, project));
 
   const expected = {
-    0: { input: { x: -1, y: 0 }, output: { x: 1, y: 0 } },
-    90: { input: { x: 0, y: -1 }, output: { x: 0, y: 1 } },
-    180: { input: { x: 1, y: 0 }, output: { x: -1, y: 0 } },
-    270: { input: { x: 0, y: 1 }, output: { x: 0, y: -1 } },
+    0: { input: { dx: -1, dy: 0 }, output: { dx: 1, dy: 0 } },
+    90: { input: { dx: 0, dy: -1 }, output: { dx: 0, dy: 1 } },
+    180: { input: { dx: 1, dy: 0 }, output: { dx: -1, dy: 0 } },
+    270: { input: { dx: 0, dy: 1 }, output: { dx: 0, dy: -1 } },
   };
   for (const rotation of [0, 90, 180, 270]) {
     gate.rotation = rotation;
-    eq(getPinDirectionVector(gate, inputId, project), expected[rotation].input, `input lead points outward @${rotation}`);
-    eq(getPinDirectionVector(gate, outputId, project), expected[rotation].output, `output lead points outward @${rotation}`);
+    eq(direction(inputId), expected[rotation].input, `input lead points outward @${rotation}`);
+    eq(direction(outputId), expected[rotation].output, `output lead points outward @${rotation}`);
   }
   // Inputs and outputs must always face opposite ways.
   for (const rotation of [0, 90, 180, 270]) {
     gate.rotation = rotation;
-    const a = getPinDirectionVector(gate, inputId, project);
-    const b = getPinDirectionVector(gate, outputId, project);
-    eq({ x: a.x + b.x, y: a.y + b.y }, { x: 0, y: 0 }, `input and output leads are opposed @${rotation}`);
+    const a = direction(inputId);
+    const b = direction(outputId);
+    eq({ dx: a.dx + b.dx, dy: a.dy + b.dy }, { dx: 0, dy: 0 }, `input and output leads are opposed @${rotation}`);
   }
 }
 
@@ -108,7 +121,7 @@ for (const rotation of [0, 90, 180, 270]) {
 {
   const gate = createComponent("OR", 60, 60);
   const before = getComponentPins(gate, project).map((pin) => getPinPosition(gate, pin.id, project));
-  gate.rotation = normalizeRotation((gate.rotation ?? 0) + 90 * 4);
+  for (let turn = 0; turn < 4; turn += 1) gate.rotation = ((gate.rotation ?? 0) + 90) % 360;
   const after = getComponentPins(gate, project).map((pin) => getPinPosition(gate, pin.id, project));
   eq(after, before, "rotating a full turn restores the original pin positions");
 }
@@ -190,10 +203,11 @@ for (const rotation of [0, 90, 180, 270]) {
   near((g.top + g.bottom) / 2, ((a.top + a.bottom) / 2 + (d.top + d.bottom) / 2) / 2, 0.01,
     "the middle bar is centred between the top and bottom bars");
 
-  // Everything has to stay inside the 118x170 body.
+  // Everything has to stay inside the inset body of the current symbol.
+  const body = getComponentBounds(createComponent("SEVEN_SEG", 0, 0), project);
   for (const [name, path] of Object.entries(paths)) {
     const box = bounds(path);
-    ok(box.left >= 4 && box.right <= 114 && box.top >= 4 && box.bottom <= 166,
+    ok(box.left >= 8 && box.right <= body.width - 8 && box.top >= 4 && box.bottom <= body.height - 4,
       `segment ${name} stays inside the component body`);
   }
 }

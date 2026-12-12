@@ -24,7 +24,7 @@
     "test:compilers": "npm run export:web && npm run test:asm:run && npm run test:c51:run && npm run test:language:run && npm run test:hints && npm run test:runtime:run && npm run test:regressions:run",
     "test:scope": "node ./scripts/test-scope-recorder.mjs && node ./scripts/test-scope-display.mjs && node ./scripts/test-stand-devices.mjs",
     "test:memory:run": "node ./scripts/test-memory-window.mjs",
-    "test:logic": "npm run export:web && node ./scripts/test-logic-circuits.mjs && node ./scripts/test-logic-routing.mjs",
+    "test:logic": "npm run export:web && node ./scripts/test-logic-circuits.mjs && node ./scripts/test-logic-routing.mjs && node ./scripts/test-logic-geometry.mjs && node ./scripts/test-editor-profiler.mjs",
     "test:analog": "npm run export:web && node ./scripts/test-analog-circuits.mjs",
     "test:v12": "node ./scripts/test-connection-lines-v12.mjs",
     "test:v13": "node ./scripts/test-shortcuts-v13.mjs",
@@ -35,7 +35,7 @@
     "test:v18": "npm run export:web && node ./scripts/test-rotation-components-v18.mjs",
     "test:v19": "npm run export:web && node ./scripts/test-component-expansion-v19.mjs",
     "test:v22": "npm run export:web && node ./scripts/test-editor-v22.mjs",
-    "test:v24": "npm run export:web && node ./scripts/test-circuit-editor-upgrade.mjs",
+    "test:v24": "npm run export:web && node ./scripts/test-circuit-persistence.mjs && node ./scripts/test-circuit-editor-upgrade.mjs",
     "test:v25": "npm run export:web && node ./scripts/test-multisim-v25.mjs",
     "test": "npm run typecheck && npm run test:compilers && npm run test:scope && npm run test:memory:run && npm run test:logic && npm run test:analog && npm run test:v12 && npm run test:v13 && npm run test:v14 && npm run test:v15 && npm run test:v16 && npm run test:v17 && npm run test:v18 && npm run test:v19 && npm run test:v22 && npm run test:v24 && npm run test:v25"
   },

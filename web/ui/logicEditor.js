@@ -1,12 +1,14 @@
 import { analogReferencePrefix, circuitNeedsContinuousAnalogStep, evaluateAnalogCircuit, formatAnalogPrimaryValue, formatEngineering, getAnalogDefinition, isAnalogKind, } from "./analogCircuit.js";
-import { assignDistinctNetWireColors, buildOrthogonalPathWithHops, computeWireNetIds, defaultWireBendPoints, detectWireCrossingsAndJunctions, findNearestWireSegmentHit, isAutoDefaultBendPoints, orthogonalPathFromPoints, orthogonalRoutePoints, parseEngineeringValue, routeCornerHandles, routeLiveWirePreview, routeWireWithPinDirections, snapToGrid, } from "./circuitGeometry.js";
+import { resolveStatefulAnalogSymbol } from "./statefulSymbolGeometry.js";
+import { createPerfPanel, perfMeasure } from "./perfMonitor.js";
+import { alignManualBendsToPins, assignDistinctNetWireColors, buildOrthogonalPathWithHops, captureNetWireMembership, computeWireNetIds, defaultWireBendPoints, detectWireCrossingsAndJunctions, findNearestWireSegmentHit, isAutoDefaultBendPoints, orthogonalPathFromPoints, orthogonalRoutePoints, parseEngineeringValue, pinExitDirectionFromBounds, routeCornerHandles, routeLiveWirePreview, routeWireWithPinDirections, simplifyOrthogonalPolyline, snapToGrid, stabilizeCircuitNetWireColors, STANDARD_GRID_UNITS, } from "./circuitGeometry.js";
 import { formatGridStepOption, formatThemeLabel, getBilingualSearchTerms, getEditorLang, setEditorLang, toggleEditorLang, tr, translateCategoryName, translateComponentDescription, translateComponentTitle, translateFamilyLabel, translateGroupLabel, } from "./editorI18n.js";
 import { buildBomRows, computeDcOperatingPoint, exportNetlistText, runAcFrequencySweep, runDcSweep, } from "./circuitAnalysis.js";
 import { CIRCUIT_EXAMPLES, parseProjectJsonText, safeLoadProjectFromStorage, safeSaveProjectToStorage, sanitizeProjectForExport, } from "./circuitPersistence.js";
 import { getCatalogModelsForKind, getDigitalIcCatalog, } from "./componentModelCatalog.js";
 import { createFloatingWindowManager, openBodePlotterPanel, openDcSweepPanel, openFloatingPropertiesWindow, openFunctionGeneratorPanel, openLogicAnalyzerPanel, openMultimeterPanel, openNetlistBomPanel, openWattmeterPanel, } from "./floatingWindows.js";
 import { SHEET_FORMATS, createSpreadsheetDock, exportSchematicAsPng, exportSchematicAsSvg, extractCircuitNets, printSchematicSheet, renderMultisimSheetFrameSvg, runElectricalRulesCheck, } from "./multisimWorkspacePanels.js";
-import { COMPONENT_LIBRARY, EDITABLE_BUILTIN_KINDS, cloneProject, createBoardLogicAdapter, createComponent, createCustomChip, createEmptyLogicProject, createStableId, evaluateCircuit, expandBuiltinComponent, getCircuitSymbolScale, getComponentBaseSize, getComponentBounds, getComponentPins, getComponentSize, getPinLocalPosition, getPinPosition, hasActiveClocks, hasMcuConnections, logicValueLabel, stepLogicProject, } from "./logicCircuit.js";
+import { COMPONENT_LIBRARY, EDITABLE_BUILTIN_KINDS, FREE_WIRE_COMPONENT_ID, cloneProject, createBoardLogicAdapter, createComponent, createCustomChip, createEmptyLogicProject, createStableId, evaluateCircuit, expandBuiltinComponent, getCircuitSymbolScale, getComponentBaseSize, getComponentBounds, getComponentPins, getComponentSize, getPinLocalPosition, getPinPosition, hasActiveClocks, hasMcuConnections, isFreeWireEndpoint, logicValueLabel, resetLogicProjectInstanceStates, stepLogicProject, } from "./logicCircuit.js";
 const SVG_NS = "http://www.w3.org/2000/svg";
 const STORAGE_KEY = "st841.logic-editor.project.v1";
 const THEME_STORAGE_KEY = "st841.logic-editor.theme.ms";
@@ -64,7 +66,11 @@ const SUPPRESS_PIN_LABEL_KINDS = new Set([
     "A_BODE_PLOTTER",
     "A_VOLTAGE_PROBE",
     "A_CURRENT_PROBE",
+    "A_ELECTROLYTIC_CAPACITOR",
+    "A_GND",
+    "LED_BAR10",
 ]);
+const analogInkBoundsCache = new Map();
 const XLA_LED_COLORS = [
     "#f87171",
     "#fb923c",
@@ -169,6 +175,8 @@ export function createLogicEditor(options) {
     let pendingCustomCircuitId = null;
     let pendingWire = null;
     let pendingBends = [];
+    /** pendingBends snapshots taken before each manual-routing click (one Backspace = one click). */
+    let pendingBendUndo = [];
     let wireCursor = null;
     let running = true;
     let open = false;
@@ -199,6 +207,69 @@ export function createLogicEditor(options) {
     let libraryFilter = "";
     let wireColorPopover = null;
     let wirePreviewPath = null;
+    let freeEndpointSeq = 1;
+    let wireStructureVersion = 0;
+    let viewportFramePending = false;
+    let navIdleTimer = null;
+    let wheelZoomActiveUntil = 0;
+    let lastEvalDurationMs = 0;
+    let hoverFramePending = false;
+    let pendingHoverEvent = null;
+    let ercBadgeCache = null;
+    const dynQueryCache = new WeakMap();
+    const autoAssignedBends = new WeakSet();
+    let netColorCache = null;
+    let svgDomCache = null;
+    let wireStaticConflictCache = null;
+    let routingBaseCache = null;
+    const DYNAMIC_COMPONENT_KINDS = new Set([
+        "LED",
+        "PROBE",
+        "PORT_OUT",
+        "SEVEN_SEG",
+        "DECODED_7SEG",
+        "HEX_DISPLAY",
+        "LED_BAR10",
+        "RGB_LED_DIGITAL",
+        "SWITCH",
+        "BUTTON",
+        "DIP4",
+        "CLOCK",
+        "A_ADUC_ADC_IN",
+        "A_VOLTMETER",
+        "A_AMMETER",
+        "A_FREQUENCY_METER",
+        "A_MULTIMETER",
+        "A_FUNCTION_GEN",
+        "A_WATTMETER",
+        "A_VOLTAGE_PROBE",
+        "A_CURRENT_PROBE",
+        "LOGIC_ANALYZER_8CH",
+        "A_OSCILLOSCOPE_2CH",
+        "A_RGB_LED",
+        "A_DUAL_COLOR_LED",
+        "A_OPTOCOUPLER",
+        "A_LED",
+        "A_IR_LED",
+        "A_LASER_DIODE",
+        "A_LAMP",
+    ]);
+    let componentIndexCache = null;
+    function findComponentFast(id) {
+        const arr = currentCircuit().components;
+        if (!componentIndexCache || componentIndexCache.arr !== arr || componentIndexCache.len !== arr.length) {
+            componentIndexCache = { arr, len: arr.length, map: new Map(arr.map((c) => [c.id, c])) };
+        }
+        const hit = componentIndexCache.map.get(id);
+        if (hit && hit.id === id)
+            return hit;
+        componentIndexCache = { arr, len: arr.length, map: new Map(arr.map((c) => [c.id, c])) };
+        return componentIndexCache.map.get(id);
+    }
+    const autoRouteCache = new Map();
+    let floatingPaste = null;
+    let lastFreePreviewPoints = null;
+    let snapApproachBends = null;
     let clipboard = null;
     let pasteOffset = 0;
     let showAirwires = true;
@@ -214,7 +285,7 @@ export function createLogicEditor(options) {
     let compactDetails = true;
     let showDcNodeVoltages = false;
     let showGrid = true;
-    let showSheetFrame = true;
+    let showSheetFrame = false;
     let highlightedNetId = null;
     let selectedNoteId = null;
     let noteDragState = null;
@@ -232,19 +303,6 @@ export function createLogicEditor(options) {
     const shell = div("logicEditorShell msDesktopLayout");
     modal.appendChild(shell);
     const winMgr = createFloatingWindowManager(shell);
-    const titlebar = div("logicTitlebar");
-    const title = div("logicWindowTitle");
-    const appBadge = document.createElement("span");
-    appBadge.className = "msTitleAppBadge";
-    appBadge.textContent = "ST";
-    const appTitleSpan = document.createElement("span");
-    appTitleSpan.className = "msWindowAppTitle";
-    appTitleSpan.textContent = tr("Схемотехнічний симулятор ST841", "ST841 Circuit Simulator");
-    const titleSep = document.createElement("span");
-    titleSep.textContent = "·";
-    titleSep.style.opacity = "0.7";
-    const titlePrefix = document.createElement("span");
-    titlePrefix.textContent = tr("Схема:", "Sheet:");
     const projectNameInput = document.createElement("input");
     projectNameInput.type = "text";
     projectNameInput.className = "logicProjectNameInput";
@@ -254,18 +312,16 @@ export function createLogicEditor(options) {
     const dirtyBadge = document.createElement("span");
     dirtyBadge.className = "logicDirtyBadge hidden";
     dirtyBadge.title = tr("Є незбережені у JSON зміни", "Unsaved JSON changes");
-    title.append(appBadge, appTitleSpan, titleSep, titlePrefix, projectNameInput, dirtyBadge);
     const windowActions = div("logicWindowActions");
     const langToggleButton = textButton(getEditorLang() === "en" ? "🌐 EN" : "🌐 UA", "logicThemeToggle msLangToggleBtn");
     langToggleButton.title = "Перемкнути мову інтерфейсу та елементів (Українська / English)";
     langToggleButton.setAttribute("aria-label", "Перемкнути мову інтерфейсу та елементів (Українська / English)");
     const themeToggleButton = textButton(themeLabel(theme), "logicThemeToggle");
-    themeToggleButton.title = tr("Перемкнути тему оформлення (Класична світла / Креслярський папір / Темна інженерна)", "Switch editor theme (Classic Light / Drafting Vellum / Dark CAD)");
+    themeToggleButton.title = tr("Перемкнути тему (Світла / Кремова / Темна)", "Switch editor theme (Light / Warm / Dark)");
     themeToggleButton.setAttribute("aria-label", "Перемкнути тему редактора");
     const closeButton = textButton("✕", "logicWindowClose");
     closeButton.title = tr("Закрити редактор", "Close editor");
-    windowActions.append(langToggleButton, themeToggleButton, closeButton);
-    titlebar.append(title, windowActions);
+    windowActions.append(projectNameInput, dirtyBadge, langToggleButton, themeToggleButton, closeButton);
     const menuBar = div("logicMenuBar");
     const fileButton = menuButton("Файл");
     const editButton = menuButton("Правка");
@@ -277,7 +333,8 @@ export function createLogicEditor(options) {
     const examplesButton = menuButton("Приклади");
     const windowMenuButton = menuButton("Вікно");
     const helpButton = menuButton("Довідка");
-    menuBar.append(fileButton, editButton, viewButton, placeButton, simMenuButton, analysisButton, toolsMenuButton, examplesButton, windowMenuButton, helpButton);
+    const menuBarSpacer = div("logicMenuBarSpacer");
+    menuBar.append(fileButton, editButton, viewButton, placeButton, simMenuButton, analysisButton, toolsMenuButton, examplesButton, windowMenuButton, helpButton, menuBarSpacer, windowActions);
     // Unified Engineering Main Toolbar (Placement + Standard Grid/Sheet/Scale/Print + Simulation Pod + View/Tools)
     const makeGrip = () => {
         const g = document.createElement("span");
@@ -301,10 +358,12 @@ export function createLogicEditor(options) {
     redoToolButton.classList.add("msToolBtn");
     const fitButton = toolbarButton("⌂", "Умістити", "Показати всю схему", false, undefined, true);
     fitButton.classList.add("msToolBtn");
-    const sheetFrameBtn = makeStdBtn("⊞", "Показати або приховати креслярську рамку та кутовий штамп");
+    const sheetFrameBtn = makeStdBtn("⊞", "Показати або приховати креслярську рамку та кутовий штамп", "msToolbarCollapseMd");
     sheetFrameBtn.classList.toggle("active", showSheetFrame);
-    const nodeVoltBtn = makeStdBtn("V", "Показати напруги вузлів на схемі (DC OP)");
+    sheetFrameBtn.setAttribute("aria-pressed", String(showSheetFrame));
+    const nodeVoltBtn = makeStdBtn("V", "Показати напруги вузлів на схемі (DC OP)", "msToolbarCollapseMd");
     nodeVoltBtn.classList.toggle("active", showDcNodeVoltages);
+    nodeVoltBtn.setAttribute("aria-pressed", String(showDcNodeVoltages));
     // Interactive Simulation Pod (Run / Pause / Stop / Step / Speed / LCD / 0-I Rocker Switch)
     const simPod = div("msSimPod");
     const runButton = toolbarButton("⏸", "Симуляція", "Запустити або призупинити симуляцію (F5)", false, undefined, true);
@@ -355,11 +414,17 @@ export function createLogicEditor(options) {
     rockerSwitch.innerHTML = "<span>0</span><span>I</span>";
     simPod.append(runButton, stopSimButton, stepButton, simSpeedSelect, simLcd, rockerSwitch);
     const mainToolbar = div("logicMainToolbar");
-    mainToolbar.appendChild(makeGrip());
+    mainToolbar.setAttribute("role", "toolbar");
+    mainToolbar.setAttribute("aria-label", "Головна панель редактора");
+    const leadGrip = makeGrip();
+    leadGrip.classList.add("msToolbarCollapseSm");
+    mainToolbar.appendChild(leadGrip);
     const quickPlacePartBtn = makeStdBtn("⊞ Компонент…", "Вибрати компонент із бази даних (Ctrl+W)", "withLabel");
     quickPlacePartBtn.addEventListener("click", () => openComponentBrowser());
     mainToolbar.appendChild(quickPlacePartBtn);
-    mainToolbar.appendChild(makeDivider());
+    const divAfterPlacePart = makeDivider();
+    divAfterPlacePart.classList.add("msToolbarCollapseSm");
+    mainToolbar.appendChild(divAfterPlacePart);
     const toolbarCategories = [
         { category: "Sources", label: "Sources", previewKind: "A_VDC" },
         { category: "Basic", label: "Basic", previewKind: "A_RESISTOR" },
@@ -371,7 +436,7 @@ export function createLogicEditor(options) {
     const categoryToolbarButtons = [];
     for (const item of toolbarCategories) {
         const button = toolbarButton("", "", `Відкрити групу компонентів «${item.category}»`, false, item.previewKind, true);
-        button.classList.add("logicCategoryToolbarButton");
+        button.classList.add("logicCategoryToolbarButton", "msToolbarCollapseSm");
         button.dataset.category = item.category;
         button.setAttribute("aria-label", item.category);
         button.addEventListener("click", (event) => {
@@ -385,7 +450,7 @@ export function createLogicEditor(options) {
     inUseSelect.className = "logicInUseSelect hidden";
     const placeGndQuickBtn = makeStdBtn("⏚", "Розмістити землю (GND)");
     const gridStepWrap = document.createElement("span");
-    gridStepWrap.className = "msGridStepWrap";
+    gridStepWrap.className = "msGridStepWrap msToolbarCollapseSm";
     gridStepWrap.title = "Стандартний крок інженерної сітки (2.54 мм = 0.1″)";
     const gridStepCaption = document.createElement("span");
     gridStepCaption.textContent = "Сітка:";
@@ -427,15 +492,16 @@ export function createLogicEditor(options) {
         }
     };
     rebuildSheetFormatOptions();
+    sheetFormatWrap.style.display = "none";
     sheetFormatWrap.append(sheetFormatCaption, sheetFormatSelect);
     const scaleWrap = document.createElement("span");
     scaleWrap.className = "msGridStepWrap msScaleWrap";
-    scaleWrap.title = "Масштаб умовних позначень елементів на аркуші";
+    scaleWrap.title = "Розмір умовних позначень елементів на схемі";
     const scaleCaption = document.createElement("span");
-    scaleCaption.textContent = "Масштаб:";
+    scaleCaption.textContent = "Розмір символів:";
     const scaleSelect = document.createElement("select");
     scaleSelect.className = "msToolbarSelect msScaleSelect";
-    scaleSelect.setAttribute("aria-label", "Масштаб елементів");
+    scaleSelect.setAttribute("aria-label", "Розмір символів");
     for (const [scaleVal, scaleText] of [
         ["0.5", "50%"],
         ["0.75", "75%"],
@@ -450,14 +516,20 @@ export function createLogicEditor(options) {
         scaleSelect.appendChild(opt);
     }
     scaleWrap.append(scaleCaption, scaleSelect);
-    const printBtn = makeStdBtn("🖨 Друк", "Друк схеми або збереження у PDF за вибраним форматом аркуша (Ctrl+P)", "withLabel msPrintBtn");
+    const printBtn = makeStdBtn("🖨 Друк", "Друк схеми або збереження у PDF за вибраним форматом аркуша (Ctrl+P)", "withLabel msPrintBtn msToolbarCollapseMd");
     const toolbarSpacer = div("logicToolbarSpacer");
     const inspectorToolButton = toolbarButton("⚙", "Властивості", "Показати або приховати панель властивостей", false, undefined, true);
     const truthButton = toolbarButton("▦", "Таблиця", "Побудувати таблицю істинності", false, undefined, true);
+    truthButton.classList.add("msToolbarCollapseMd");
     const verifyButton = toolbarButton("✓", "Перевірити", "Перевірити схему за заданими тестовими векторами", false, undefined, true);
+    verifyButton.classList.add("msToolbarCollapseMd");
     const chipButton = toolbarButton("▣", "Мікросхема", "Створити вкладену мікросхему", false, undefined, true);
+    chipButton.classList.add("msToolbarCollapseMd");
     const fullscreenButton = toolbarButton("⛶", "На весь екран", "Увімкнути або вимкнути повноекранний режим", false, undefined, true);
-    mainToolbar.append(placeGndQuickBtn, makeDivider(), undoToolButton, redoToolButton, fitButton, makeDivider(), gridStepWrap, sheetFormatWrap, scaleWrap, printBtn, toolbarSpacer, simPod, makeDivider(), nodeVoltBtn, sheetFrameBtn, inspectorToolButton, truthButton, verifyButton, chipButton, fullscreenButton);
+    const moreToolsBtn = makeStdBtn("⋯", "Додаткові дії панелі", "msToolbarMoreBtn");
+    moreToolsBtn.setAttribute("aria-haspopup", "menu");
+    moreToolsBtn.setAttribute("aria-expanded", "false");
+    mainToolbar.append(placeGndQuickBtn, makeDivider(), undoToolButton, redoToolButton, fitButton, makeDivider(), gridStepWrap, sheetFormatWrap, scaleWrap, printBtn, toolbarSpacer, simPod, makeDivider(), nodeVoltBtn, sheetFrameBtn, inspectorToolButton, truthButton, verifyButton, chipButton, fullscreenButton, moreToolsBtn);
     const breadcrumb = div("logicBreadcrumb");
     const body = div("logicEditorBody msWorkspaceBody");
     const canvasArea = div("logicCanvasArea");
@@ -501,7 +573,6 @@ export function createLogicEditor(options) {
         button.addEventListener("click", () => {
             if (tool === item.kind) {
                 setTool("select");
-                renderCanvas();
                 return;
             }
             pendingPlacementProps = null;
@@ -530,11 +601,14 @@ export function createLogicEditor(options) {
     canvasHud.append(hudZoomOut, hudZoomValue, hudZoomIn, hudFit, hudCoords, hudProbe);
     canvasHud.addEventListener("pointerdown", (event) => event.stopPropagation());
     canvasHud.addEventListener("wheel", (event) => event.stopPropagation(), { passive: true });
-    canvasArea.appendChild(canvasHud);
     const exampleBanner = div("logicExampleBanner hidden");
     exampleBanner.addEventListener("pointerdown", (event) => event.stopPropagation());
     exampleBanner.addEventListener("wheel", (event) => event.stopPropagation(), { passive: true });
     canvasArea.appendChild(exampleBanner);
+    const perfPanel = createPerfPanel(canvasArea, () => ({
+        components: currentCircuit().components.length,
+        wires: currentCircuit().wires.length,
+    }));
     const inspectorDrawer = div("logicInspectorDrawer hidden");
     inspectorDrawer.addEventListener("pointerdown", (event) => event.stopPropagation());
     inspectorDrawer.addEventListener("wheel", (event) => event.stopPropagation(), { passive: true });
@@ -566,14 +640,17 @@ export function createLogicEditor(options) {
         else if (layer === "showSheetFrame") {
             showSheetFrame = value;
             sheetFrameBtn.classList.toggle("active", showSheetFrame);
+            sheetFrameBtn.setAttribute("aria-pressed", String(showSheetFrame));
         }
         else if (layer === "showNodeVoltages") {
             showDcNodeVoltages = value;
             nodeVoltBtn.classList.toggle("active", showDcNodeVoltages);
+            nodeVoltBtn.setAttribute("aria-pressed", String(showDcNodeVoltages));
         }
         else if (layer === "showPinNumbers") {
             compactDetails = !value;
             svg.classList.toggle("compactDetails", compactDetails);
+            return;
         }
         else if (layer === "showAirwires") {
             showAirwires = value;
@@ -630,8 +707,8 @@ export function createLogicEditor(options) {
     const setSheetFormat = (fmt) => {
         snapshot();
         currentCircuit().sheetFormat = fmt;
-        showSheetFrame = true;
-        sheetFrameBtn.classList.toggle("active", true);
+        showSheetFrame = false;
+        sheetFrameBtn.classList.toggle("active", false);
         sheetFormatSelect.value = fmt;
         persistProject();
         renderCanvas();
@@ -665,7 +742,7 @@ export function createLogicEditor(options) {
             const toComp = circuit.components.find((c) => c.id === wire.to.componentId);
             if (!fromComp || !toComp)
                 continue;
-            wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId);
+            wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId, wire.id);
         }
         scaleSelect.value = String(allowed);
         persistProject();
@@ -677,7 +754,7 @@ export function createLogicEditor(options) {
         printSchematicSheet(svg, fmt, project.name, getEditorLang());
     };
     const focusComponentOnSheet = (componentId, openProps = false) => {
-        const comp = currentCircuit().components.find((c) => c.id === componentId);
+        const comp = findComponentFast(componentId);
         if (!comp)
             return;
         selectComponent(comp.id, false);
@@ -690,8 +767,12 @@ export function createLogicEditor(options) {
             cy > viewport.y + viewport.height * 0.88) {
             viewport.x = cx - viewport.width / 2;
             viewport.y = cy - viewport.height / 2;
+            applyViewportTransform();
         }
-        renderAll();
+        syncSelectionDom();
+        renderProperties();
+        renderQuickSliderBar();
+        updateStatus();
         if (openProps) {
             if (!openBenchInstrumentForComponent(comp)) {
                 openComponentPropertiesDialog(comp);
@@ -716,17 +797,17 @@ export function createLogicEditor(options) {
         onHighlightNet: setHighlightedNet,
         onRenameNet: (net) => openRenameNetDialog(net),
         onEditComponentLabel: (componentId, newLabel) => {
-            const comp = currentCircuit().components.find((c) => c.id === componentId);
+            const comp = findComponentFast(componentId);
             const trimmed = newLabel.trim();
             if (!comp || !trimmed || trimmed === comp.label)
                 return;
             snapshot();
             comp.label = trimmed;
             persistProject();
-            renderAll();
+            refreshComponentsInPlace([comp], false);
         },
         onEditComponentPrimaryValue: (componentId, rawValue) => {
-            const comp = currentCircuit().components.find((c) => c.id === componentId);
+            const comp = findComponentFast(componentId);
             if (!comp)
                 return false;
             const def = getAnalogDefinition(comp.kind);
@@ -744,7 +825,7 @@ export function createLogicEditor(options) {
                     comp.props[def.primaryParameter] = parsed.value;
                     resetAnalogHistory(comp);
                     persistProject();
-                    renderAll();
+                    refreshComponentsInPlace([comp], false);
                     return true;
                 }
             }
@@ -755,7 +836,7 @@ export function createLogicEditor(options) {
                     Object.assign(comp.props, hit.parameters, { model: hit.id });
                     resetAnalogHistory(comp);
                     persistProject();
-                    renderAll();
+                    refreshComponentsInPlace([comp], false);
                     return true;
                 }
             }
@@ -792,7 +873,7 @@ export function createLogicEditor(options) {
     diagPanel.addEventListener("pointerdown", (event) => event.stopPropagation());
     diagPanel.addEventListener("wheel", (event) => event.stopPropagation(), { passive: true });
     statusBar.append(statusCellMain, statusCellSim, statusCellCursor, statusCellErc, statusCellCounts, diagPanel);
-    shell.append(titlebar, menuBar, mainToolbar, breadcrumb, body, spreadsheetDock.element, statusBar);
+    shell.append(menuBar, mainToolbar, breadcrumb, body, spreadsheetDock.element, statusBar);
     const importInput = document.createElement("input");
     importInput.type = "file";
     importInput.accept = ".json,.logic.json";
@@ -811,12 +892,10 @@ export function createLogicEditor(options) {
         const lang = getEditorLang();
         langToggleButton.textContent = lang === "en" ? "🌐 EN" : "🌐 UA";
         langToggleButton.title = "Перемкнути мову інтерфейсу та елементів (Українська / English)";
-        appTitleSpan.textContent = tr("Схемотехнічний симулятор ST841", "ST841 Circuit Simulator", lang);
-        titlePrefix.textContent = tr("Схема:", "Sheet:", lang);
         projectNameInput.title = tr("Назва проєкту схеми", "Schematic project name", lang);
         dirtyBadge.title = tr("Є незбережені у JSON зміни", "Unsaved JSON changes", lang);
         themeToggleButton.textContent = themeLabel(theme);
-        themeToggleButton.title = tr("Перемкнути тему оформлення (Класична світла / Креслярський папір / Темна інженерна)", "Switch editor theme (Classic Light / Drafting Vellum / Dark CAD)", lang);
+        themeToggleButton.title = tr("Перемкнути тему (Світла / Кремова / Темна)", "Switch editor theme (Light / Warm / Dark)", lang);
         closeButton.title = tr("Закрити редактор", "Close editor", lang);
         fileButton.textContent = tr("Файл", "File", lang);
         editButton.textContent = tr("Правка", "Edit", lang);
@@ -846,10 +925,14 @@ export function createLogicEditor(options) {
         sheetFormatCaption.textContent = tr("Аркуш:", "Sheet:", lang);
         sheetFormatWrap.title = tr("Формат креслярського аркуша (ISO A4–A0)", "Schematic sheet format (ISO A4–A0)", lang);
         rebuildSheetFormatOptions();
-        scaleCaption.textContent = tr("Масштаб:", "Scale:", lang);
-        scaleWrap.title = tr("Масштаб умовних позначень елементів на аркуші", "Component symbol scale on sheet", lang);
+        mainToolbar.setAttribute("aria-label", tr("Головна панель редактора", "Main schematic toolbar", lang));
+        scaleCaption.textContent = tr("Розмір символів:", "Symbol size:", lang);
+        scaleSelect.setAttribute("aria-label", tr("Розмір символів", "Symbol size", lang));
+        scaleWrap.title = tr("Розмір умовних позначень елементів на схемі", "Component symbol size on schematic", lang);
         printBtn.textContent = tr("🖨 Друк", "🖨 Print", lang);
         printBtn.title = tr("Друк схеми або збереження у PDF за вибраним форматом аркуша (Ctrl+P)", "Print schematic or save as PDF for selected sheet format (Ctrl+P)", lang);
+        moreToolsBtn.title = tr("Додаткові дії панелі", "More toolbar actions", lang);
+        moreToolsBtn.setAttribute("aria-label", tr("Додаткові дії панелі", "More toolbar actions", lang));
         runButton.title = tr("Запустити або призупинити симуляцію (F5)", "Run or pause simulation (F5)", lang);
         stopSimButton.title = tr("Зупинити симуляцію та скинути t = 0", "Stop simulation and reset t = 0", lang);
         stepButton.title = tr("Один крок симуляції (5 мс)", "Single simulation step (5 ms)", lang);
@@ -867,9 +950,10 @@ export function createLogicEditor(options) {
             inst.button.title = instTitle;
             inst.button.setAttribute("aria-label", instTitle);
         }
-        hudZoomOut.title = tr("Зменшити масштаб", "Zoom out", lang);
-        hudZoomIn.title = tr("Збільшити масштаб", "Zoom in", lang);
+        hudZoomOut.title = tr("Зменшити зум полотна", "Zoom out canvas", lang);
+        hudZoomIn.title = tr("Збільшити зум полотна", "Zoom in canvas", lang);
         hudFit.title = tr("Умістити схему", "Fit schematic", lang);
+        statusCellCounts.title = tr("Кількість елементів, дротів і зум полотна", "Component count, wire count, and canvas zoom", lang);
         inspectorClose.title = tr("Сховати інспектор", "Hide inspector", lang);
         libraryTab.textContent = tr("У схемі", "In circuit", lang);
         propertiesTab.textContent = tr("Властивості", "Properties", lang);
@@ -1009,7 +1093,7 @@ export function createLogicEditor(options) {
                 () => setSheetFormat(fmt),
             ]),
             ...[0.5, 0.75, 1, 1.25].map((sc) => [
-                `${curScale === sc ? "✓ " : ""}${tr("Масштаб елементів", "Symbol scale")}: ${Math.round(sc * 100)}%`,
+                `${curScale === sc ? "✓ " : ""}${tr("Розмір символів", "Symbol size")}: ${Math.round(sc * 100)}%`,
                 () => setCircuitSymbolScale(sc),
             ]),
             ["---", () => undefined],
@@ -1017,13 +1101,16 @@ export function createLogicEditor(options) {
             [`${!compactDetails ? "✓ " : ""}${tr("Показувати номери виводів пасивних елементів", "Show Passive Pin Numbers")}`, () => {
                     compactDetails = !compactDetails;
                     svg.classList.toggle("compactDetails", compactDetails);
-                    renderCanvas();
                 }],
             [`${showAirwires ? "✓ " : ""}${tr("Показувати connection lines", "Show Connection Lines")}`, () => applyLayerToggle("showAirwires", !showAirwires)],
             ["---", () => undefined],
             [tr("Умістити схему", "Fit Circuit"), fitCircuit],
             [tr("Умістити аркуш", "Fit Sheet"), () => fitSheetInViewport()],
-            [tr("Вид 100%", "Zoom 100%"), () => { viewport = { x: 0, y: 0, width: 1400, height: 900 }; renderCanvas(); }],
+            [tr("Зум полотна 100%", "Canvas Zoom 100%"), () => {
+                    const aspect = Math.max(1, svg.clientHeight) / Math.max(1, svg.clientWidth);
+                    viewport = { x: 0, y: 0, width: 1400, height: 1400 * aspect };
+                    applyViewportTransform();
+                }],
             [tr("Скинути підсвічування вузла", "Clear Net Highlight"), () => setHighlightedNet(null)],
             [document.fullscreenElement ? tr("Вийти з повноекранного режиму", "Exit Fullscreen") : tr("На весь екран", "Fullscreen"), toggleFullscreen],
         ]);
@@ -1061,13 +1148,17 @@ export function createLogicEditor(options) {
         [`${integrationMethod === "backward-euler" ? "✓ " : ""}${tr("Метод: Backward Euler (стійкий)", "Method: Backward Euler (Stable)")}`, () => {
                 integrationMethod = "backward-euler";
                 syncSimSpeedSelect();
-                renderCanvas();
+                syncSimPodUi();
+                if (showSheetFrame)
+                    renderCanvas();
                 updateStatus();
             }],
         [`${integrationMethod === "trapezoidal" ? "✓ " : ""}${tr("Метод: Trapezoidal (LC-резонанс)", "Method: Trapezoidal (LC Resonance)")}`, () => {
                 integrationMethod = "trapezoidal";
                 syncSimSpeedSelect();
-                renderCanvas();
+                syncSimPodUi();
+                if (showSheetFrame)
+                    renderCanvas();
                 updateStatus();
             }],
         ["---", () => undefined],
@@ -1146,6 +1237,44 @@ export function createLogicEditor(options) {
         setCircuitSymbolScale(raw);
     });
     printBtn.addEventListener("click", triggerPrintSchematic);
+    moreToolsBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (!dropdown.classList.contains("hidden") && moreToolsBtn.getAttribute("aria-expanded") === "true") {
+            closeDropdown();
+            return;
+        }
+        const items = [
+            [tr("🖨 Друк схеми / PDF…   Ctrl+P", "🖨 Print Schematic / PDF...   Ctrl+P"), triggerPrintSchematic],
+            [
+                `${showSheetFrame ? "✓ " : ""}${tr("⊞ Креслярська рамка", "⊞ Drafting Sheet Frame")}`,
+                () => applyLayerToggle("showSheetFrame", !showSheetFrame),
+            ],
+            [
+                `${showDcNodeVoltages ? "✓ " : ""}${tr("V Напруги вузлів на схемі (DC OP)", "V Node Voltages on Sheet (DC OP)")}`,
+                () => applyLayerToggle("showNodeVoltages", !showDcNodeVoltages),
+            ],
+            ["---", () => undefined],
+            [tr("▦ Таблиця істинності…", "▦ Truth Table..."), showTruthTable],
+            [tr("☑ Перевірити за векторами…", "☑ Test Vector Verifier..."), showVectorVerifier],
+            [tr("▣ Створити підсхему (IC)…", "▣ Create Subcircuit (IC)..."), createChipDialog],
+        ];
+        if (window.innerWidth <= 1240) {
+            items.push(["---", () => undefined]);
+            for (const st of [5, 10, 20, 40, 1]) {
+                items.push([
+                    `${gridStep === st ? "✓ " : ""}${tr("Сітка", "Grid")}: ${formatGridStepOption(st)}`,
+                    () => setGridStep(st),
+                ]);
+            }
+            items.push(["---", () => undefined]);
+            for (const cat of toolbarCategories) {
+                items.push([`${translateGroupLabel(cat.category)}…`, () => openComponentBrowser(cat.category)]);
+            }
+        }
+        openMenu(moreToolsBtn, items);
+        moreToolsBtn.setAttribute("aria-expanded", "true");
+        moreToolsBtn.classList.add("active");
+    });
     placeGndQuickBtn.addEventListener("click", () => {
         pendingPlacementProps = null;
         setTool("A_GND");
@@ -1236,6 +1365,12 @@ export function createLogicEditor(options) {
     svg.addEventListener("pointerdown", onCanvasPointerDown);
     svg.tabIndex = 0;
     svg.addEventListener("pointermove", onCanvasPointerMove);
+    svg.addEventListener("pointerleave", () => {
+        if (!pendingWire && !dragState) {
+            clearHoveredPin();
+            syncTouchIndicatorDots([]);
+        }
+    });
     svg.addEventListener("pointerup", onCanvasPointerUp);
     svg.addEventListener("pointercancel", onCanvasPointerUp);
     svg.addEventListener("wheel", onCanvasWheel, { passive: false });
@@ -1260,7 +1395,6 @@ export function createLogicEditor(options) {
             pendingCustomCircuitId = null;
             pendingPlacementProps = null;
             setTool("select");
-            renderCanvas();
             return;
         }
         const target = event.target;
@@ -1269,8 +1403,9 @@ export function createLogicEditor(options) {
             const noteNode = target.closest("[data-note-id]");
             if (noteNode?.dataset.noteId) {
                 const noteId = noteNode.dataset.noteId;
+                clearSelection();
                 selectedNoteId = noteId;
-                renderCanvas();
+                syncSelectionDom();
                 openNoteContextMenu(noteId, event.clientX, event.clientY);
                 return;
             }
@@ -1279,26 +1414,29 @@ export function createLogicEditor(options) {
                 const wire = currentCircuit().wires.find((w) => w.id === wireNode.dataset.wireId);
                 if (wire && wire.mode !== "air") {
                     selectWire(wire.id, false);
-                    renderCanvas();
+                    syncSelectionDom();
+                    renderProperties();
+                    updateStatus();
                     openWireContextMenu(wire, event.clientX, event.clientY);
                     return;
                 }
             }
             const componentNode = target.closest("[data-component-id]");
             const component = componentNode
-                ? currentCircuit().components.find((item) => item.id === componentNode.dataset.componentId)
+                ? findComponentFast(String(componentNode.dataset.componentId))
                 : undefined;
             if (component) {
                 if (!selectedIds.has(component.id)) {
                     selectComponent(component.id, false);
-                    renderAll();
+                    syncSelectionDom();
+                    renderProperties();
+                    updateStatus();
                 }
                 openComponentContextMenu(component, event.clientX, event.clientY);
                 return;
             }
             if (pendingWire) {
                 cancelPendingConnection();
-                renderCanvas();
                 updateStatus();
             }
             return;
@@ -1328,7 +1466,8 @@ export function createLogicEditor(options) {
             event.target !== toolsMenuButton &&
             event.target !== examplesButton &&
             event.target !== windowMenuButton &&
-            event.target !== viewButton) {
+            event.target !== viewButton &&
+            !moreToolsBtn.contains(event.target)) {
             closeDropdown();
         }
     };
@@ -1343,7 +1482,9 @@ export function createLogicEditor(options) {
             syncNow();
         }
         else if (open) {
-            renderAll();
+            evaluation = evaluateCurrent();
+            updateCanvasDynamicDom();
+            updateStatus();
         }
     });
     function syncSimSpeedSelect() {
@@ -1386,7 +1527,7 @@ export function createLogicEditor(options) {
             btnEl.textContent = "Run";
         });
         if (open) {
-            renderCanvas();
+            updateCanvasDynamicDom();
             updateActiveScopeDialog();
             updateInspectorLiveReadouts();
             spreadsheetDock.updateLive();
@@ -1561,6 +1702,7 @@ export function createLogicEditor(options) {
                 }
             }
         }
+        resetLogicProjectInstanceStates(project);
     }
     function syncNow() {
         if (destroyed)
@@ -1593,6 +1735,7 @@ export function createLogicEditor(options) {
         open = true;
         document.documentElement.classList.add("logicEditorScrollLock");
         modal.classList.remove("hidden");
+        perfPanel.setEditorOpen(true);
         lastEvalTimestamp = performance.now();
         lastClockTime = lastEvalTimestamp;
         renderAll();
@@ -1604,11 +1747,13 @@ export function createLogicEditor(options) {
     }
     function closeEditor() {
         open = false;
+        perfPanel.setEditorOpen(false);
         document.documentElement.classList.remove("logicEditorScrollLock");
         modal.classList.add("hidden");
         pendingWire = null;
         pendingWireMode = "wire";
         pendingBends = [];
+        pendingBendUndo = [];
         bendDragState = null;
         wireDragState = null;
         marqueeState = null;
@@ -1632,6 +1777,10 @@ export function createLogicEditor(options) {
             window.clearTimeout(statusFlashTimer);
             statusFlashTimer = null;
         }
+        if (navIdleTimer != null) {
+            window.clearTimeout(navIdleTimer);
+            navIdleTimer = null;
+        }
         if (rafId != null) {
             window.cancelAnimationFrame(rafId);
             rafId = null;
@@ -1643,11 +1792,15 @@ export function createLogicEditor(options) {
         window.removeEventListener("beforeunload", onBeforeUnload);
         document.removeEventListener("click", onDocumentClick);
         document.removeEventListener("fullscreenchange", onFullscreenChange);
+        perfPanel.destroy();
         winMgr.destroy();
         adapter.releaseAll();
         modal.remove();
     }
     function buildLibraryPanel() {
+        perfMeasure("buildLibraryPanel", buildLibraryPanelImpl);
+    }
+    function buildLibraryPanelImpl() {
         libraryPanel.innerHTML = "";
         const openBrowserButton = document.createElement("button");
         openBrowserButton.type = "button";
@@ -1692,11 +1845,14 @@ export function createLogicEditor(options) {
             const dispTitle = translateComponentTitle(component.kind, definition?.title ?? component.kind);
             const button = document.createElement("button");
             button.type = "button";
+            button.dataset.compId = component.id;
             button.className = `logicInUseItem${selectedIds.has(component.id) ? " active" : ""}`;
             button.innerHTML = `<span class="logicLibrarySymbol">${componentPreviewSvg(component.kind)}</span><span><strong>${escapeHtml(component.label)}</strong><small>${escapeHtml(dispTitle)}</small></span>`;
             button.addEventListener("click", () => {
                 selectComponent(component.id, false);
-                renderAll();
+                syncSelectionDom();
+                renderProperties();
+                updateStatus();
             });
             list.appendChild(button);
         }
@@ -1712,8 +1868,10 @@ export function createLogicEditor(options) {
         pendingWire = null;
         pendingWireMode = "wire";
         pendingBends = [];
+        pendingBendUndo = [];
         wirePreviewPath = null;
         clearHoveredPin();
+        syncTouchIndicatorDots([]);
         svg.querySelectorAll(".logicPlacementPreview").forEach((node) => node.remove());
         svg.classList.toggle("wireMode", tool === "wire");
         svg.classList.toggle("placementMode", isComponentTool(tool));
@@ -1727,6 +1885,65 @@ export function createLogicEditor(options) {
     }
     function currentCircuit() {
         return project.circuits[currentCircuitId];
+    }
+    function refreshComponentsInPlace(components, rebuildWires = false) {
+        const circuit = currentCircuit();
+        evaluation = evaluateCurrent();
+        const connectedPinKeys = new Set();
+        for (const w of circuit.wires) {
+            if (w.mode === "air")
+                continue;
+            if (!isFreeWireEndpoint(w.from))
+                connectedPinKeys.add(`${w.from.componentId}:${w.from.pinId}`);
+            if (!isFreeWireEndpoint(w.to))
+                connectedPinKeys.add(`${w.to.componentId}:${w.to.pinId}`);
+        }
+        let highlightedPinKeys;
+        if (highlightedNetId) {
+            const nets = extractCircuitNets(project, currentCircuitId, evaluation);
+            const activeNet = nets.find((n) => n.netId === highlightedNetId);
+            if (activeNet)
+                highlightedPinKeys = new Set(activeNet.pinKeys);
+        }
+        const dom = getSvgDomCache();
+        for (const comp of components) {
+            const oldGroup = dom.compGroupsById.get(comp.id) ?? svg.querySelector(`.logicComponent[data-component-id="${CSS.escape(comp.id)}"]`);
+            if (oldGroup && oldGroup.parentNode) {
+                const freshGroup = renderComponent(comp, connectedPinKeys, highlightedPinKeys);
+                oldGroup.replaceWith(freshGroup);
+            }
+            const inUseTitle = libraryPanel.querySelector(`.logicInUseItem[data-comp-id="${CSS.escape(comp.id)}"] strong`);
+            if (inUseTitle && inUseTitle.textContent !== comp.label) {
+                inUseTitle.textContent = comp.label;
+            }
+        }
+        if (rebuildWires) {
+            refreshWireLayerDom();
+        }
+        else {
+            wireStructureVersion += 1;
+        }
+        syncSelectionDom();
+        updateCanvasDynamicDom();
+        renderProperties();
+        renderQuickSliderBar();
+        updateInspectorLiveReadouts();
+        updateActiveScopeDialog();
+        spreadsheetDock.updateLive();
+        winMgr.updateAll();
+        updateStatus();
+    }
+    function applyLiveActuationUpdate() {
+        evaluation = evaluateCurrent();
+        syncSelectionDom();
+        updateCanvasDynamicDom();
+        renderProperties();
+        renderQuickSliderBar();
+        updateInspectorLiveReadouts();
+        updateActiveScopeDialog();
+        spreadsheetDock.updateLive();
+        winMgr.updateAll();
+        updateStatus();
     }
     function toggleSwitchComponent(component) {
         snapshot();
@@ -1744,7 +1961,7 @@ export function createLogicEditor(options) {
         }
         selectComponent(component.id, false);
         persistProject();
-        renderAll();
+        applyLiveActuationUpdate();
     }
     function onCanvasPointerDown(event) {
         closeDropdown();
@@ -1766,8 +1983,18 @@ export function createLogicEditor(options) {
             return;
         }
         svg.focus({ preventScroll: true });
+        if (floatingPaste) {
+            if (event.button === 0)
+                finalizeFloatingPaste();
+            else if (event.button === 2)
+                cancelFloatingPaste();
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+        }
         if ((event.button === 1 || (event.button === 0 && spacePressed)) && !isComponentTool(tool) && !pendingWire) {
             panState = { x: viewport.x, y: viewport.y, startX: event.clientX, startY: event.clientY };
+            svg.classList.add("isNavigating");
             svg.setPointerCapture(event.pointerId);
             event.preventDefault();
             return;
@@ -1820,15 +2047,20 @@ export function createLogicEditor(options) {
         }
         if (event.button === 0 && isComponentTool(tool)) {
             snapshot();
-            const size = getComponentSize({ kind: tool }, project);
+            const pos = computePlacementPosition(tool, world, pendingPlacementRotation);
             const usedIds = new Set(currentCircuit().components.map((item) => item.id));
-            const component = createComponent(tool, snapToStandard10(world.x - size.width / 2), snapToStandard10(world.y - size.height / 2), usedIds);
+            const component = createComponent(tool, pos.x, pos.y, usedIds);
             if (pendingPlacementRotation !== 0)
                 component.rotation = pendingPlacementRotation;
             if (pendingPlacementProps)
                 Object.assign(component.props, pendingPlacementProps);
             assignUniqueReference(component);
             currentCircuit().components.push(component);
+            const reattachedFree = reattachFreeWireEndpoints([component.id]);
+            const connectedCoincident = autoConnectCoincidentPins([component.id]);
+            if (!reattachedFree && !connectedCoincident) {
+                tryConnectPlacedComponentToWire(component);
+            }
             selectComponent(component.id, false);
             if (!event.shiftKey)
                 setTool("select");
@@ -1839,12 +2071,14 @@ export function createLogicEditor(options) {
             return;
         }
         if (variableTextNode) {
-            const component = currentCircuit().components.find((item) => item.id === variableTextNode.dataset.componentId);
+            const component = findComponentFast(String(variableTextNode.dataset.componentId));
             if (component)
                 selectComponent(component.id, false);
+            syncSelectionDom();
+            renderProperties();
+            updateStatus();
             if (component)
                 openVariableAnalogDialog(component);
-            renderAll();
             event.preventDefault();
             event.stopPropagation();
             return;
@@ -1856,12 +2090,11 @@ export function createLogicEditor(options) {
             if (!wire || !Number.isInteger(bendIndex))
                 return;
             selectWire(wire.id, false);
-            const source = currentCircuit().components.find((item) => item.id === wire.from.componentId);
-            const destination = currentCircuit().components.find((item) => item.id === wire.to.componentId);
-            if (!source || !destination)
+            const circuit = currentCircuit();
+            const from = resolveWireEndpointPosition(circuit, wire.from);
+            const to = resolveWireEndpointPosition(circuit, wire.to);
+            if (!from || !to)
                 return;
-            const from = getPinPosition(source, wire.from.pinId, project);
-            const to = getPinPosition(destination, wire.to.pinId, project);
             const route = wireRoute(wire, from, to);
             wire.bendPoints = route.handles.map((point) => ({ x: point.x, y: point.y }));
             if (!wire.bendPoints[bendIndex])
@@ -1871,10 +2104,20 @@ export function createLogicEditor(options) {
             svg.setPointerCapture(event.pointerId);
             event.preventDefault();
             event.stopPropagation();
-            renderCanvas();
+            syncSelectionDom();
+            updateWireDom(wire);
             return;
         }
-        if (momentaryNode) {
+        const canActuateControl = event.button === 0 &&
+            !pendingWire &&
+            tool !== "wire" &&
+            !hoveredPin &&
+            !pinNode &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.altKey &&
+            !event.shiftKey;
+        if (canActuateControl && momentaryNode) {
             const componentId = String(momentaryNode.dataset.componentId);
             const component = currentCircuit().components.find((item) => item.id === componentId);
             if (component?.kind === "BUTTON" || component?.kind === "A_PUSH_BUTTON") {
@@ -1883,32 +2126,34 @@ export function createLogicEditor(options) {
                 else
                     component.state.pressed = true;
                 selectComponent(component.id, false);
-                renderAll();
+                applyLiveActuationUpdate();
                 const release = () => {
                     if (component.kind === "BUTTON")
                         component.state.value = 0;
                     else
                         component.state.pressed = false;
-                    renderAll();
+                    applyLiveActuationUpdate();
                     window.removeEventListener("pointerup", release);
                     window.removeEventListener("pointercancel", release);
                 };
                 window.addEventListener("pointerup", release);
                 window.addEventListener("pointercancel", release);
             }
+            event.preventDefault();
             event.stopPropagation();
             return;
         }
-        if (toggleNode) {
+        if (canActuateControl && toggleNode) {
             const componentId = String(toggleNode.dataset.componentId);
             const component = currentCircuit().components.find((item) => item.id === componentId);
             if (component && TOGGLE_ON_CLICK_KINDS.has(component.kind)) {
                 toggleSwitchComponent(component);
             }
+            event.preventDefault();
             event.stopPropagation();
             return;
         }
-        if (dipBitNode) {
+        if (canActuateControl && dipBitNode) {
             const componentId = String(dipBitNode.dataset.componentId);
             const bit = Number(dipBitNode.dataset.dipBit);
             const component = currentCircuit().components.find((item) => item.id === componentId && item.kind === "DIP4");
@@ -1917,8 +2162,9 @@ export function createLogicEditor(options) {
                 component.state.value = (Number(component.state.value ?? 0) ^ (1 << bit)) & 0x0f;
                 selectComponent(component.id, false);
                 persistProject();
-                renderAll();
+                applyLiveActuationUpdate();
             }
+            event.preventDefault();
             event.stopPropagation();
             return;
         }
@@ -1941,7 +2187,7 @@ export function createLogicEditor(options) {
                 preDragProject = cloneProject(project);
                 noteDragState = { noteId: note.id, start: world, origin: { x: note.x, y: note.y } };
                 svg.setPointerCapture(event.pointerId);
-                renderCanvas();
+                syncSelectionDom();
                 event.preventDefault();
                 event.stopPropagation();
                 return;
@@ -1953,6 +2199,17 @@ export function createLogicEditor(options) {
                 pinId: String(pinNode.dataset.pin),
             };
             handlePinClick(endpoint, event.shiftKey ? "air" : "wire");
+            if (pendingWire) {
+                wireCursor = world;
+                updateHoveredPinFromPoint(event.clientX, event.clientY);
+                updateWirePreview();
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+        }
+        if (!pendingWire && event.button === 0 && (tool === "select" || tool === "wire") && hoveredPin && !(tool === "select" && wireNode)) {
+            handlePinClick(hoveredPin, event.shiftKey ? "air" : "wire");
             if (pendingWire) {
                 wireCursor = world;
                 updateHoveredPinFromPoint(event.clientX, event.clientY);
@@ -1992,8 +2249,29 @@ export function createLogicEditor(options) {
             ensureWireBendPoints(wire);
             preDragProject = cloneProject(project);
             wireDragState = { wireId, start: world, origins: (wire.bendPoints ?? []).map((point) => ({ ...point })) };
+            const circuit = currentCircuit();
+            const dragFromPos = resolveWireEndpointPosition(circuit, wire.from);
+            const dragToPos = resolveWireEndpointPosition(circuit, wire.to);
+            if (dragFromPos && dragToPos && wire.mode !== "air") {
+                const routePoints = orthogonalRoutePoints(dragFromPos, wireDragState.origins, dragToPos);
+                let bestDist = Infinity;
+                for (let i = 1; i < routePoints.length; i += 1) {
+                    const a = routePoints[i - 1];
+                    const b = routePoints[i];
+                    const px = clamp(world.x, Math.min(a.x, b.x), Math.max(a.x, b.x));
+                    const py = clamp(world.y, Math.min(a.y, b.y), Math.max(a.y, b.y));
+                    const d = Math.hypot(world.x - px, world.y - py);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        wireDragState.segmentIndex = i - 1;
+                    }
+                }
+                if (wireDragState.segmentIndex !== undefined)
+                    wireDragState.routePoints = routePoints;
+            }
             svg.setPointerCapture(event.pointerId);
-            renderCanvas();
+            syncSelectionDom();
+            updateWireDom(wire);
             renderProperties();
             updateStatus();
             event.preventDefault();
@@ -2010,20 +2288,29 @@ export function createLogicEditor(options) {
             const component = currentCircuit().components.find((item) => item.id === componentId);
             if (!component)
                 return;
-            const now = performance.now();
-            const repeatedTap = lastComponentTap?.id === componentId && now - lastComponentTap.at < 420;
-            lastComponentTap = { id: componentId, at: now };
-            if (event.detail >= 2 || repeatedTap) {
-                event.preventDefault();
-                event.stopPropagation();
-                openComponentDoubleAction(component, event);
-                return;
+            const isInteractiveSwitch = Boolean(momentaryNode || toggleNode || dipBitNode) ||
+                TOGGLE_ON_CLICK_KINDS.has(component.kind) ||
+                component.kind === "A_PUSH_BUTTON" ||
+                component.kind === "BUTTON" ||
+                component.kind === "DIP4";
+            if (!isInteractiveSwitch) {
+                const now = performance.now();
+                const repeatedTap = lastComponentTap?.id === componentId && now - lastComponentTap.at < 420;
+                lastComponentTap = { id: componentId, at: now };
+                if (event.detail >= 2 || repeatedTap) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    openComponentDoubleAction(component, event);
+                    return;
+                }
             }
             if (tool === "wire")
                 return;
             if (event.shiftKey) {
                 selectComponent(componentId, true);
-                renderAll();
+                syncSelectionDom();
+                renderProperties();
+                updateStatus();
                 return;
             }
             if (!selectedIds.has(componentId))
@@ -2032,57 +2319,78 @@ export function createLogicEditor(options) {
                 preDragProject = cloneProject(project);
                 const origins = new Map();
                 for (const id of selectedIds) {
-                    const selected = currentCircuit().components.find((item) => item.id === id);
+                    const selected = findComponentFast(id);
                     if (selected)
                         origins.set(id, { x: selected.x, y: selected.y });
                 }
                 const wireOrigins = [];
-                for (const wire of currentCircuit().wires) {
+                const dragCircuit = currentCircuit();
+                for (const wire of dragCircuit.wires) {
                     if (wire.mode === "air")
                         continue;
-                    if (!origins.has(wire.from.componentId) && !origins.has(wire.to.componentId))
+                    const fromInGroup = origins.has(wire.from.componentId);
+                    const toInGroup = origins.has(wire.to.componentId);
+                    if (!fromInGroup && !toInGroup)
                         continue;
-                    const fromComp = currentCircuit().components.find((item) => item.id === wire.from.componentId);
-                    const toComp = currentCircuit().components.find((item) => item.id === wire.to.componentId);
-                    if (!fromComp || !toComp)
+                    const origFromPos = resolveWireEndpointPosition(dragCircuit, wire.from);
+                    const origToPos = resolveWireEndpointPosition(dragCircuit, wire.to);
+                    if (!origFromPos || !origToPos)
                         continue;
-                    const wasAutoDefault = checkWireIsAutoDefault(wire, fromComp, toComp);
+                    const fromComp = findComponentFast(wire.from.componentId);
+                    const toComp = findComponentFast(wire.to.componentId);
+                    const wasAutoDefault = Boolean(!fromInGroup || !toInGroup) && Boolean(fromComp && toComp && checkWireIsAutoDefault(wire, fromComp, toComp));
                     const currentBends = Array.isArray(wire.bendPoints) && wire.bendPoints.length
                         ? wire.bendPoints.map((point) => ({ x: point.x, y: point.y }))
-                        : routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId);
-                    wireOrigins.push({ wireId: wire.id, bendPoints: currentBends, wasAutoDefault });
+                        : fromComp && toComp
+                            ? routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId, wire.id)
+                            : defaultWireBendPoints(origFromPos, origToPos, effectiveWireGrid());
+                    wireOrigins.push({ wireId: wire.id, bendPoints: currentBends, wasAutoDefault, origFromPos, origToPos });
                 }
                 dragState = {
                     start: world,
                     startClient: { x: event.clientX, y: event.clientY },
                     moved: false,
-                    toggleOnClickId: TOGGLE_ON_CLICK_KINDS.has(component.kind) && selectedIds.size === 1 ? component.id : null,
+                    detachOnMove: Boolean(event.ctrlKey || event.metaKey || event.altKey),
+                    detached: false,
+                    toggleOnClickId: !event.ctrlKey &&
+                        !event.metaKey &&
+                        !event.altKey &&
+                        TOGGLE_ON_CLICK_KINDS.has(component.kind) &&
+                        selectedIds.size === 1
+                        ? component.id
+                        : null,
                     origins,
                     wireOrigins,
+                    wiresById: new Map(dragCircuit.wires.map((w) => [w.id, w])),
+                    lastSnappedDx: 0,
+                    lastSnappedDy: 0,
+                    pendingDx: 0,
+                    pendingDy: 0,
                 };
                 svg.setPointerCapture(event.pointerId);
             }
-            renderAll();
+            syncSelectionDom();
+            renderProperties();
+            updateStatus();
             return;
         }
         // Manual routing: a click on empty sheet space adds a corner to the pending wire.
         if (pendingWire && event.button === 0) {
-            const lastAnchor = pendingBends.length > 0
-                ? pendingBends[pendingBends.length - 1]
-                : (() => {
-                    const src = currentCircuit().components.find((c) => c.id === pendingWire.componentId);
-                    return src ? getPinPosition(src, pendingWire.pinId, project) : null;
-                })();
-            let bx = snap(world.x);
-            let by = snap(world.y);
-            if (lastAnchor) {
-                const axisTol = Math.max(4, effectiveWireGrid() * 0.45);
-                if (Math.abs(world.y - lastAnchor.y) <= axisTol)
-                    by = lastAnchor.y;
-                else if (Math.abs(world.x - lastAnchor.x) <= axisTol)
-                    bx = lastAnchor.x;
+            if (pendingWireMode === "wire") {
+                const src = currentCircuit().components.find((c) => c.id === pendingWire.componentId);
+                if (src) {
+                    const fromPos = getPinPosition(src, pendingWire.pinId, project);
+                    const srcDir = getPinExitDirection(src, pendingWire.pinId);
+                    const routeCtx = buildRoutingContext(undefined, new Set([`${src.id}:${pendingWire.pinId}`]));
+                    const previewPts = routeLiveWirePreview(fromPos, pendingBends, world, effectiveWireGrid(), null, srcDir, null, routeCtx);
+                    if (previewPts.length >= 2) {
+                        const nextBends = previewPts.slice(1).map((pt) => ({ x: pt.x, y: pt.y }));
+                        if (JSON.stringify(nextBends) !== JSON.stringify(pendingBends))
+                            pendingBendUndo.push(pendingBends);
+                        pendingBends = nextBends;
+                    }
+                }
             }
-            pendingBends.push({ x: bx, y: by });
             wireCursor = world;
             updateWirePreview();
             event.preventDefault();
@@ -2090,17 +2398,29 @@ export function createLogicEditor(options) {
             return;
         }
         if (tool === "select" && event.button === 0) {
-            if (!event.shiftKey)
+            const hadSelection = selectedIds.size > 0 || selectedWireIds.size > 0 || selectedNoteId !== null;
+            if (!event.shiftKey && hadSelection) {
                 clearSelection();
+            }
             marqueeState = { start: world, current: world, additive: event.shiftKey };
             svg.setPointerCapture(event.pointerId);
-            renderCanvas();
+            if (!event.shiftKey && hadSelection) {
+                syncSelectionDom();
+                renderProperties();
+                updateStatus();
+            }
+            updateMarqueeRect();
             return;
         }
         clearSelection();
-        renderAll();
+        syncSelectionDom();
+        renderProperties();
+        updateStatus();
     }
     function onCanvasPointerMove(event) {
+        perfMeasure("onCanvasPointerMove", () => onCanvasPointerMoveImpl(event));
+    }
+    function onCanvasPointerMoveImpl(event) {
         const world = screenToWorld(event.clientX, event.clientY);
         wireCursor = world;
         const mmUnit = tr("мм", "mm");
@@ -2109,13 +2429,17 @@ export function createLogicEditor(options) {
         const coordStr = `X: ${mmX} ${mmUnit}, Y: ${mmY} ${mmUnit}`;
         hudCoords.textContent = `X: ${mmX} ${mmUnit}  Y: ${mmY} ${mmUnit}`;
         statusCellCursor.textContent = highlightedNetId ? `${coordStr} · Net` : coordStr;
+        if (floatingPaste) {
+            moveFloatingPaste(world);
+            return;
+        }
         if (noteDragState) {
             const note = (currentCircuit().notes ?? []).find((n) => n.id === noteDragState.noteId);
             if (!note)
                 return;
             note.x = snap(noteDragState.origin.x + (world.x - noteDragState.start.x));
             note.y = snap(noteDragState.origin.y + (world.y - noteDragState.start.y));
-            const g = svg.querySelector(`.msCanvasTextNote[data-note-id="${note.id}"]`);
+            const g = svg.querySelector(`.msCanvasTextNote[data-note-id="${CSS.escape(note.id)}"]`);
             if (g)
                 g.setAttribute("transform", `translate(${note.x} ${note.y})`);
             return;
@@ -2125,6 +2449,9 @@ export function createLogicEditor(options) {
             const point = wire?.bendPoints?.[bendDragState.bendIndex];
             if (!wire || !point)
                 return;
+            if (!bendDragState.hiddenAux) {
+                bendDragState.hiddenAux = hideWireNetAuxDuringDrag(wire);
+            }
             point.x = snap(world.x);
             point.y = snap(world.y);
             updateWireDom(wire);
@@ -2134,11 +2461,42 @@ export function createLogicEditor(options) {
             const wire = currentCircuit().wires.find((item) => item.id === wireDragState.wireId);
             if (!wire)
                 return;
+            if (!wireDragState.hiddenAux) {
+                wireDragState.hiddenAux = hideWireNetAuxDuringDrag(wire);
+            }
             const dx = world.x - wireDragState.start.x;
             const dy = world.y - wireDragState.start.y;
             const sdx = snap(dx);
             const sdy = snap(dy);
-            wire.bendPoints = wireDragState.origins.map((point) => ({ x: snap(point.x + sdx), y: snap(point.y + sdy) }));
+            const pts = wireDragState.routePoints;
+            const seg = wireDragState.segmentIndex;
+            if (pts && seg !== undefined && pts.length >= 2) {
+                // Drag only the grabbed segment perpendicular to itself; pins stay fixed and
+                // stub corners are inserted at pin ends so the wire stays orthogonal.
+                const a = pts[seg];
+                const b = pts[seg + 1];
+                const horizontal = Math.abs(a.y - b.y) <= Math.abs(a.x - b.x);
+                const shift = (p) => (horizontal ? { x: p.x, y: snap(p.y + sdy) } : { x: snap(p.x + sdx), y: p.y });
+                const next = [
+                    ...pts.slice(0, seg + 1),
+                    shift(a),
+                    shift(b),
+                    ...pts.slice(seg + 1),
+                ];
+                if (seg > 0)
+                    next.splice(seg, 1);
+                if (seg + 2 < pts.length)
+                    next.splice(next.length - (pts.length - seg - 1), 1);
+                const simplified = simplifyOrthogonalPolyline(next);
+                const corners = routeCornerHandles(simplified);
+                const first = simplified[0];
+                const last = simplified[simplified.length - 1];
+                // Empty bendPoints means "auto-route" elsewhere, so keep a collinear midpoint for straight wires.
+                wire.bendPoints = corners.length ? corners : [{ x: (first.x + last.x) / 2, y: (first.y + last.y) / 2 }];
+            }
+            else {
+                wire.bendPoints = wireDragState.origins.map((point) => ({ x: snap(point.x + sdx), y: snap(point.y + sdy) }));
+            }
             updateWireDom(wire);
             return;
         }
@@ -2148,15 +2506,15 @@ export function createLogicEditor(options) {
             return;
         }
         if (pendingWire && !dragState && !panState) {
-            // The preview path is a single SVG attribute update and should follow every pointer event.
+            updateHoveredPinFromPoint(event.clientX, event.clientY);
             updateWirePreview();
             if (!wireFramePending) {
+                // Coalesce status-bar refreshes to one per animation frame while routing.
                 wireFramePending = true;
-                const clientX = event.clientX;
-                const clientY = event.clientY;
                 window.requestAnimationFrame(() => {
                     wireFramePending = false;
-                    updateHoveredPinFromPoint(clientX, clientY);
+                    if (pendingWire)
+                        updateStatus();
                 });
             }
             return;
@@ -2171,99 +2529,227 @@ export function createLogicEditor(options) {
             const scaleY = viewport.height / Math.max(1, svg.clientHeight);
             viewport.x = panState.x - (event.clientX - panState.startX) * scaleX;
             viewport.y = panState.y - (event.clientY - panState.startY) * scaleY;
-            svg.setAttribute("viewBox", `${viewport.x} ${viewport.y} ${viewport.width} ${viewport.height}`);
+            markCanvasNavigating();
+            scheduleViewportTransform();
             return;
         }
         if (!dragState) {
-            updateLiveHoverProbe(event.target);
+            pendingHoverEvent = { clientX: event.clientX, clientY: event.clientY, target: event.target };
+            if (!hoverFramePending) {
+                hoverFramePending = true;
+                window.requestAnimationFrame(() => {
+                    hoverFramePending = false;
+                    const ev = pendingHoverEvent;
+                    if (!ev || dragState || panState)
+                        return;
+                    updateHoveredPinFromPoint(ev.clientX, ev.clientY, ev.target);
+                    updateLiveHoverProbe(ev.target);
+                });
+            }
             return;
         }
         if (!dragState.moved) {
             if (Math.hypot(event.clientX - dragState.startClient.x, event.clientY - dragState.startClient.y) <= 4)
                 return;
             dragState.moved = true;
+            if (!dragState.detached && (dragState.detachOnMove || event.ctrlKey || event.metaKey || event.altKey)) {
+                dragState.detachOnMove = true;
+                detachDraggedComponentsFromWires(dragState);
+            }
+        }
+        if (!dragState.detached && (event.ctrlKey || event.metaKey || event.altKey)) {
+            dragState.detachOnMove = true;
+            detachDraggedComponentsFromWires(dragState);
         }
         const dx = world.x - dragState.start.x;
         const dy = world.y - dragState.start.y;
+        const compStep = gridStep <= 1 ? STANDARD_GRID_UNITS : gridStep;
+        const snapComp = (v) => snapToGrid(v, compStep);
         const firstEntry = dragState.origins.values().next().value;
-        const snappedDx = firstEntry ? snap(firstEntry.x + dx) - firstEntry.x : snap(dx);
-        const snappedDy = firstEntry ? snap(firstEntry.y + dy) - firstEntry.y : snap(dy);
-        for (const [id, origin] of dragState.origins) {
-            const component = currentCircuit().components.find((item) => item.id === id);
-            if (!component)
-                continue;
-            component.x = snap(origin.x + snappedDx);
-            component.y = snap(origin.y + snappedDy);
-        }
-        for (const wo of dragState.wireOrigins) {
-            const wire = currentCircuit().wires.find((item) => item.id === wo.wireId);
-            if (!wire)
-                continue;
-            const fromMoved = dragState.origins.has(wire.from.componentId);
-            const toMoved = dragState.origins.has(wire.to.componentId);
-            if (fromMoved && toMoved) {
-                wire.bendPoints = wo.bendPoints.map((point) => ({ x: snap(point.x + snappedDx), y: snap(point.y + snappedDy) }));
-            }
-            else if (wo.wasAutoDefault) {
-                const fromComp = currentCircuit().components.find((item) => item.id === wire.from.componentId);
-                const toComp = currentCircuit().components.find((item) => item.id === wire.to.componentId);
-                if (fromComp && toComp) {
-                    wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId);
-                }
-            }
-        }
+        const snappedDx = firstEntry ? snapComp(firstEntry.x + dx) - firstEntry.x : snapComp(dx);
+        const snappedDy = firstEntry ? snapComp(firstEntry.y + dy) - firstEntry.y : snapComp(dy);
+        if (snappedDx === dragState.pendingDx && snappedDy === dragState.pendingDy)
+            return;
+        dragState.pendingDx = snappedDx;
+        dragState.pendingDy = snappedDy;
         if (!dragFramePending) {
             dragFramePending = true;
             window.requestAnimationFrame(() => {
                 dragFramePending = false;
-                if (dragState)
-                    updateDraggedComponentsDom(dragState.origins.keys());
+                if (!dragState)
+                    return;
+                const sdx = dragState.pendingDx;
+                const sdy = dragState.pendingDy;
+                if (sdx === dragState.lastSnappedDx && sdy === dragState.lastSnappedDy)
+                    return;
+                dragState.lastSnappedDx = sdx;
+                dragState.lastSnappedDy = sdy;
+                for (const [id, origin] of dragState.origins) {
+                    const component = findComponentFast(id);
+                    if (!component)
+                        continue;
+                    component.x = origin.x + sdx;
+                    component.y = origin.y + sdy;
+                }
+                for (const wo of dragState.wireOrigins) {
+                    const wire = dragState.wiresById.get(wo.wireId);
+                    if (!wire)
+                        continue;
+                    const fromMoved = dragState.origins.has(wire.from.componentId);
+                    const toMoved = dragState.origins.has(wire.to.componentId);
+                    applyDraggedWireOrigin(wo, wire, fromMoved, toMoved, sdx, sdy, true);
+                }
+                const suppressTouch = Boolean(dragState.detachOnMove) || currentCircuit().wires.length > 60;
+                updateDraggedComponentsDom(dragState.origins.keys(), suppressTouch);
+                if (!dragState.dragAuxNodes) {
+                    dragState.dragAuxNodes = collectComponentDragAuxNodes(dragState);
+                }
+                for (const { node, base } of dragState.dragAuxNodes.rigid) {
+                    node.setAttribute("transform", base ? `translate(${sdx} ${sdy}) ${base}` : `translate(${sdx} ${sdy})`);
+                }
             });
         }
+    }
+    function hideWireNetAuxDuringDrag(wire) {
+        const netId = getCachedNetColors(currentCircuit()).netIds.get(wire.id) ?? wire.id;
+        const hidden = [];
+        svg.querySelectorAll(".logicJunctionDot, .msWireNetFlag").forEach((el) => {
+            if (el.dataset.netId === netId || el.dataset.wireNetFlag === wire.id) {
+                el.style.display = "none";
+                hidden.push(el);
+            }
+        });
+        return hidden;
+    }
+    function collectComponentDragAuxNodes(state) {
+        const circuit = currentCircuit();
+        const wireNetIds = getCachedNetColors(circuit).netIds;
+        const touchedNets = new Set();
+        const deformingNets = new Set();
+        for (const w of circuit.wires) {
+            if (w.mode === "air")
+                continue;
+            const fromMoved = state.origins.has(w.from.componentId);
+            const toMoved = state.origins.has(w.to.componentId);
+            const netId = wireNetIds.get(w.id) ?? w.id;
+            if (fromMoved || toMoved)
+                touchedNets.add(netId);
+            if (!(fromMoved && toMoved))
+                deformingNets.add(netId);
+        }
+        const rigid = [];
+        const hidden = [];
+        svg.querySelectorAll(".logicJunctionDot").forEach((dot) => {
+            const netId = dot.dataset.netId ?? "";
+            if (!touchedNets.has(netId))
+                return;
+            if (deformingNets.has(netId)) {
+                dot.style.display = "none";
+                hidden.push(dot);
+            }
+            else {
+                rigid.push({ node: dot, base: dot.getAttribute("transform") ?? "" });
+            }
+        });
+        svg.querySelectorAll(".msWireNetFlag").forEach((flag) => {
+            const wid = flag.dataset.wireNetFlag ?? "";
+            const w = state.wiresById.get(wid);
+            if (!w)
+                return;
+            const fromMoved = state.origins.has(w.from.componentId);
+            const toMoved = state.origins.has(w.to.componentId);
+            if (!fromMoved && !toMoved)
+                return;
+            if (fromMoved && toMoved) {
+                rigid.push({ node: flag, base: flag.getAttribute("transform") ?? "" });
+            }
+            else {
+                flag.style.display = "none";
+                hidden.push(flag);
+            }
+        });
+        return { rigid, hidden };
     }
     function onCanvasPointerUp(event) {
         if (noteDragState) {
             const note = (currentCircuit().notes ?? []).find((n) => n.id === noteDragState.noteId);
-            if (note && preDragProject) {
+            const movedNote = note && (note.x !== noteDragState.origin.x || note.y !== noteDragState.origin.y);
+            if (movedNote && preDragProject) {
                 history.push(preDragProject);
                 if (history.length > 50)
                     history.shift();
                 future = [];
                 markDirty();
                 updateToolbarState();
+                persistProject();
             }
             noteDragState = null;
             preDragProject = null;
-            persistProject();
-            renderCanvas();
         }
         if (bendDragState) {
+            const prevHiddenAux = bendDragState.hiddenAux;
             const wire = currentCircuit().wires.find((item) => item.id === bendDragState.wireId);
             const point = wire?.bendPoints?.[bendDragState.bendIndex];
             if (point) {
                 point.x = snap(point.x);
                 point.y = snap(point.y);
             }
+            const changed = preDragProject !== null &&
+                structuralGeometrySignature(preDragProject, currentCircuitId) !== structuralGeometrySignature(project, currentCircuitId);
             commitDragHistory();
             bendDragState = null;
-            persistProject();
-            renderCanvas();
+            if (changed) {
+                persistProject();
+                refreshWireLayerDom();
+                updateCanvasDynamicDom();
+            }
+            else if (prevHiddenAux) {
+                for (const el of prevHiddenAux)
+                    el.style.removeProperty("display");
+            }
         }
         if (wireDragState) {
+            const prevHiddenAux = wireDragState.hiddenAux;
             const wire = currentCircuit().wires.find((item) => item.id === wireDragState.wireId);
-            if (wire?.bendPoints) {
+            if (wire?.bendPoints && !wireDragState.routePoints) {
                 wire.bendPoints = wire.bendPoints.map((point) => ({ x: snap(point.x), y: snap(point.y) }));
             }
+            const changed = preDragProject !== null &&
+                structuralGeometrySignature(preDragProject, currentCircuitId) !== structuralGeometrySignature(project, currentCircuitId);
             commitDragHistory();
             wireDragState = null;
-            persistProject();
-            renderCanvas();
+            if (changed) {
+                persistProject();
+                refreshWireLayerDom();
+                updateCanvasDynamicDom();
+            }
+            else if (prevHiddenAux) {
+                for (const el of prevHiddenAux)
+                    el.style.removeProperty("display");
+            }
         }
         if (marqueeState) {
-            finishMarqueeSelection();
-            marqueeState = null;
-            marqueeRect = null;
-            renderAll();
+            const movedMarquee = Math.hypot(marqueeState.current.x - marqueeState.start.x, marqueeState.current.y - marqueeState.start.y) > 2;
+            if (movedMarquee) {
+                const beforeSel = `${[...selectedIds].join(",")}|${[...selectedWireIds].join(",")}`;
+                finishMarqueeSelection();
+                const afterSel = `${[...selectedIds].join(",")}|${[...selectedWireIds].join(",")}`;
+                marqueeRect?.remove();
+                marqueeState = null;
+                marqueeRect = null;
+                if (beforeSel !== afterSel) {
+                    // Selection changed: update selection classes/boxes + inspector only.
+                    syncSelectionDom();
+                    renderProperties();
+                }
+                updateStatus();
+            }
+            else {
+                marqueeRect?.remove();
+                marqueeState = null;
+                marqueeRect = null;
+                updateStatus();
+            }
         }
         if (dragState) {
             const finishedDrag = dragState;
@@ -2277,90 +2763,217 @@ export function createLogicEditor(options) {
                 }
             }
             else if (finishedDrag.moved) {
+                const compStep = gridStep <= 1 ? STANDARD_GRID_UNITS : gridStep;
+                const snapComp = (v) => snapToGrid(v, compStep);
                 let snappedDx = 0;
                 let snappedDy = 0;
                 let hasDelta = false;
-                for (const [id, origin] of finishedDrag.origins) {
-                    const component = currentCircuit().components.find((item) => item.id === id);
-                    if (!component)
-                        continue;
-                    component.x = snap(component.x);
-                    component.y = snap(component.y);
-                    if (!hasDelta) {
-                        snappedDx = component.x - origin.x;
-                        snappedDy = component.y - origin.y;
+                const firstOrigin = finishedDrag.origins.entries().next().value;
+                if (firstOrigin) {
+                    const firstComp = findComponentFast(firstOrigin[0]);
+                    if (firstComp) {
+                        const dxWorld = screenToWorld(event.clientX, event.clientY).x - finishedDrag.start.x;
+                        const dyWorld = screenToWorld(event.clientX, event.clientY).y - finishedDrag.start.y;
+                        snappedDx = snapComp(firstOrigin[1].x + dxWorld) - firstOrigin[1].x;
+                        snappedDy = snapComp(firstOrigin[1].y + dyWorld) - firstOrigin[1].y;
                         hasDelta = true;
                     }
                 }
+                for (const [id, origin] of finishedDrag.origins) {
+                    const component = findComponentFast(id);
+                    if (!component)
+                        continue;
+                    component.x = hasDelta ? origin.x + snappedDx : snapComp(component.x);
+                    component.y = hasDelta ? origin.y + snappedDy : snapComp(component.y);
+                }
+                wireStructureVersion += 1;
                 for (const wo of finishedDrag.wireOrigins) {
-                    const wire = currentCircuit().wires.find((item) => item.id === wo.wireId);
+                    const wire = finishedDrag.wiresById.get(wo.wireId);
                     if (!wire)
                         continue;
                     const fromMoved = finishedDrag.origins.has(wire.from.componentId);
                     const toMoved = finishedDrag.origins.has(wire.to.componentId);
-                    if (fromMoved && toMoved) {
-                        wire.bendPoints = wo.bendPoints.map((point) => ({
-                            x: snap(point.x + snappedDx),
-                            y: snap(point.y + snappedDy),
-                        }));
-                    }
-                    else if (wo.wasAutoDefault) {
-                        const fromComp = currentCircuit().components.find((item) => item.id === wire.from.componentId);
-                        const toComp = currentCircuit().components.find((item) => item.id === wire.to.componentId);
-                        if (fromComp && toComp) {
-                            wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId);
+                    applyDraggedWireOrigin(wo, wire, fromMoved, toMoved, snappedDx, snappedDy, false);
+                }
+                const skipAutoSnap = Boolean(finishedDrag.detachOnMove || event.ctrlKey || event.metaKey || event.altKey);
+                let snappedAnyWire = false;
+                if (!skipAutoSnap) {
+                    if (reattachFreeWireEndpoints(finishedDrag.origins.keys()))
+                        snappedAnyWire = true;
+                    if (autoConnectCoincidentPins(finishedDrag.origins.keys()))
+                        snappedAnyWire = true;
+                    if (finishedDrag.origins.size <= 3) {
+                        for (const movedId of finishedDrag.origins.keys()) {
+                            const movedComp = findComponentFast(movedId);
+                            if (movedComp && tryConnectPlacedComponentToWire(movedComp)) {
+                                snappedAnyWire = true;
+                            }
                         }
                     }
                 }
                 commitDragHistory();
                 persistProject();
-                renderCanvas();
+                evaluation = evaluateCurrent();
+                if (snappedAnyWire) {
+                    renderCanvas();
+                }
+                else {
+                    updateDraggedComponentsDom(finishedDrag.origins.keys(), true);
+                    refreshWireLayerDom();
+                    updateCanvasDynamicDom();
+                }
                 renderProperties();
                 updateStatus();
+                spreadsheetDock.updateLive();
+                winMgr.updateAll();
             }
         }
+        const endedPan = panState !== null;
         preDragProject = null;
         panState = null;
+        if (endedPan) {
+            applyViewportTransform();
+            if (performance.now() >= wheelZoomActiveUntil) {
+                svg.classList.remove("isNavigating");
+            }
+        }
         clearHoveredPin();
+        syncTouchIndicatorDots([]);
         if (svg.hasPointerCapture(event.pointerId))
             svg.releasePointerCapture(event.pointerId);
     }
     function getPinExitDirection(component, pinId) {
-        const pinPos = getPinPosition(component, pinId, project);
-        const bounds = getComponentBounds(component, project);
-        const cx = bounds.x + bounds.width / 2;
-        const cy = bounds.y + bounds.height / 2;
-        const dx = pinPos.x - cx;
-        const dy = pinPos.y - cy;
-        const halfW = Math.max(1, bounds.width / 2);
-        const halfH = Math.max(1, bounds.height / 2);
-        if (Math.abs(dx) / halfW >= Math.abs(dy) / halfH) {
-            return { dx: dx >= 0 ? 1 : -1, dy: 0 };
-        }
-        return { dx: 0, dy: dy >= 0 ? 1 : -1 };
+        return pinExitDirectionFromBounds(getPinPosition(component, pinId, project), getComponentBounds(component, project));
     }
-    function routeWireComponentEndpoints(fromComp, fromPinId, toComp, toPinId) {
+    function buildRoutingContext(excludeWireId, sameNetPinKeys) {
+        return perfMeasure("buildRoutingContext", () => buildRoutingContextImpl(excludeWireId, sameNetPinKeys));
+    }
+    function buildRoutingContextImpl(excludeWireId, sameNetPinKeys) {
+        const circuit = currentCircuit();
+        const grid = effectiveWireGrid();
+        let base = routingBaseCache;
+        if (dragState || !base || base.version !== wireStructureVersion || base.circuitId !== currentCircuitId || base.grid !== grid) {
+            const obstacles = [];
+            for (const comp of circuit.components) {
+                const b = getComponentBounds(comp, project);
+                const insetX = Math.min(8, Math.max(4, b.width * 0.14));
+                const insetY = Math.min(6, Math.max(4, b.height * 0.14));
+                const w = Math.max(6, b.width - insetX * 2);
+                const h = Math.max(6, b.height - insetY * 2);
+                obstacles.push({
+                    id: comp.id,
+                    x: b.x + (b.width - w) / 2,
+                    y: b.y + (b.height - h) / 2,
+                    width: w,
+                    height: h,
+                });
+            }
+            const wireNetIds = getCachedNetColors(circuit).netIds;
+            const routedWires = [];
+            for (const w of circuit.wires) {
+                if (w.mode === "air")
+                    continue;
+                const fPos = resolveWireEndpointPosition(circuit, w.from);
+                const tPos = resolveWireEndpointPosition(circuit, w.to);
+                if (!fPos || !tPos)
+                    continue;
+                const handles = Array.isArray(w.bendPoints) && w.bendPoints.length
+                    ? w.bendPoints.filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y))
+                    : defaultWireBendPoints(fPos, tPos, grid);
+                routedWires.push({
+                    id: w.id,
+                    netId: wireNetIds.get(w.id) ?? w.id,
+                    fromKey: `${w.from.componentId}:${w.from.pinId}`,
+                    toKey: `${w.to.componentId}:${w.to.pinId}`,
+                    points: orthogonalRoutePoints(fPos, handles, tPos),
+                });
+            }
+            base = { version: wireStructureVersion, circuitId: currentCircuitId, grid, obstacles, wireNetIds, routedWires };
+            if (!dragState)
+                routingBaseCache = base;
+        }
+        const sameNetIds = new Set();
+        if (sameNetPinKeys && sameNetPinKeys.size > 0) {
+            for (const rw of base.routedWires) {
+                if (sameNetPinKeys.has(rw.fromKey) || sameNetPinKeys.has(rw.toKey)) {
+                    sameNetIds.add(rw.netId);
+                }
+            }
+        }
+        const existingWires = [];
+        for (const rw of base.routedWires) {
+            if (rw.id === excludeWireId)
+                continue;
+            existingWires.push({
+                points: rw.points,
+                sameNet: sameNetIds.has(rw.netId),
+            });
+        }
+        return { obstacles: base.obstacles, existingWires };
+    }
+    function routeWireComponentEndpoints(fromComp, fromPinId, toComp, toPinId, excludeWireId) {
+        // Auto-routing is expensive (obstacle-aware search over every wire), so memoize by geometry.
+        const a = getPinPosition(fromComp, fromPinId, project);
+        const b = getPinPosition(toComp, toPinId, project);
+        const key = `${currentCircuitId}|${excludeWireId ?? ""}|${a.x},${a.y}|${b.x},${b.y}|${fromComp.rotation ?? 0},${toComp.rotation ?? 0}|${effectiveWireGrid()}`;
+        const cached = autoRouteCache.get(key);
+        if (cached) {
+            const cloned = cached.map((p) => ({ x: p.x, y: p.y }));
+            autoAssignedBends.add(cloned);
+            return cloned;
+        }
+        const result = perfMeasure("routeWireComponentEndpoints (автотрасування)", () => routeWireComponentEndpointsImpl(fromComp, fromPinId, toComp, toPinId, excludeWireId));
+        if (autoRouteCache.size > 5000)
+            autoRouteCache.clear();
+        autoRouteCache.set(key, result.map((p) => ({ x: p.x, y: p.y })));
+        autoAssignedBends.add(result);
+        return result;
+    }
+    function routeWireComponentEndpointsImpl(fromComp, fromPinId, toComp, toPinId, excludeWireId) {
         const from = getPinPosition(fromComp, fromPinId, project);
         const to = getPinPosition(toComp, toPinId, project);
         const fromDir = getPinExitDirection(fromComp, fromPinId);
         const toDir = getPinExitDirection(toComp, toPinId);
-        return routeWireWithPinDirections(from, to, fromDir, toDir, effectiveWireGrid());
+        const ctx = buildRoutingContext(excludeWireId, new Set([`${fromComp.id}:${fromPinId}`, `${toComp.id}:${toPinId}`]));
+        return routeWireWithPinDirections(from, to, fromDir, toDir, effectiveWireGrid(), ctx);
     }
     function checkWireIsAutoDefault(wire, fromComp, toComp) {
+        if (!wire.bendPoints || wire.bendPoints.length === 0)
+            return true;
+        if (autoAssignedBends.has(wire.bendPoints))
+            return true;
         const from = getPinPosition(fromComp, wire.from.pinId, project);
         const to = getPinPosition(toComp, wire.to.pinId, project);
         const fromDir = getPinExitDirection(fromComp, wire.from.pinId);
         const toDir = getPinExitDirection(toComp, wire.to.pinId);
-        return isAutoDefaultBendPoints(wire.bendPoints, from, to, effectiveWireGrid(), fromDir, toDir);
+        if (isAutoDefaultBendPoints(wire.bendPoints, from, to, effectiveWireGrid(), fromDir, toDir)) {
+            autoAssignedBends.add(wire.bendPoints);
+            return true;
+        }
+        const expected = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId, wire.id);
+        if (expected.length === wire.bendPoints.length) {
+            let match = true;
+            for (let i = 0; i < expected.length; i += 1) {
+                if (Math.abs(expected[i].x - wire.bendPoints[i].x) > 1.5 || Math.abs(expected[i].y - wire.bendPoints[i].y) > 1.5) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                autoAssignedBends.add(wire.bendPoints);
+                return true;
+            }
+        }
+        return false;
     }
     function resolveRoutedWireStrokeColor(wire, wireNetIds, netColors) {
         if (wireHasConflict(wire))
             return "#d74242";
-        const custom = normalizeWireColor(wire.color);
-        if (custom)
-            return custom;
         const netId = wireNetIds.get(wire.id) ?? wire.id;
-        return netColors.get(netId) ?? netColors.get(wire.id) ?? null;
+        const netColor = netColors.get(netId) ?? netColors.get(wire.id);
+        if (netColor)
+            return netColor;
+        return normalizeWireColor(wire.color);
     }
     function applyNetWireColor(targetWire, nextColor) {
         const circuit = currentCircuit();
@@ -2390,15 +3003,17 @@ export function createLogicEditor(options) {
         for (const w of circuit.wires) {
             if (w.mode === "air")
                 continue;
+            const fPos = resolveWireEndpointPosition(circuit, w.from);
+            const tPos = resolveWireEndpointPosition(circuit, w.to);
+            if (!fPos || !tPos)
+                continue;
             const fc = circuit.components.find((c) => c.id === w.from.componentId);
             const tc = circuit.components.find((c) => c.id === w.to.componentId);
-            if (!fc || !tc)
-                continue;
-            const fPos = getPinPosition(fc, w.from.pinId, project);
-            const tPos = getPinPosition(tc, w.to.pinId, project);
             const handles = Array.isArray(w.bendPoints) && w.bendPoints.length
                 ? w.bendPoints.filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y))
-                : routeWireComponentEndpoints(fc, w.from.pinId, tc, w.to.pinId);
+                : fc && tc
+                    ? routeWireComponentEndpoints(fc, w.from.pinId, tc, w.to.pinId, w.id)
+                    : defaultWireBendPoints(fPos, tPos, effectiveWireGrid());
             const pts = orthogonalRoutePoints(fPos, handles, tPos);
             routedGeometries.push({
                 id: w.id,
@@ -2492,28 +3107,41 @@ export function createLogicEditor(options) {
         const sourceDir = getPinExitDirection(sourceComp, pendingWire.pinId);
         let headPoints;
         if (pendingBends.length > 0) {
-            const manual = pendingBends.map((p) => ({ x: snap(p.x), y: snap(p.y) }));
+            const manual = alignManualBendsToPins(sourcePos, pendingBends, candidate.snappedHit, effectiveWireGrid());
             headPoints = orthogonalRoutePoints(sourcePos, manual, candidate.snappedHit);
         }
         else {
             const approachDir = candidate.hit.orientation === "h"
                 ? { dx: 0, dy: sourcePos.y >= candidate.snappedHit.y ? 1 : -1 }
                 : { dx: sourcePos.x >= candidate.snappedHit.x ? 1 : -1, dy: 0 };
-            const autoHead = routeWireWithPinDirections(sourcePos, candidate.snappedHit, sourceDir, approachDir, effectiveWireGrid());
+            const juncCtx = buildRoutingContext(candidate.hit.wireId, new Set([
+                `${sourceComp.id}:${pendingWire.pinId}`,
+                `${candidate.targetEndpoint.componentId}:${candidate.targetEndpoint.pinId}`,
+            ]));
+            const autoHead = routeWireWithPinDirections(sourcePos, candidate.snappedHit, sourceDir, approachDir, effectiveWireGrid(), juncCtx);
             headPoints = orthogonalRoutePoints(sourcePos, autoHead, candidate.snappedHit);
         }
-        const fullFromSourceToTarget = [...headPoints, ...candidate.tailPoints.slice(1)];
+        const fullFromSourceToTarget = simplifyOrthogonalPolyline([...headPoints, ...candidate.tailPoints.slice(1)]);
         const fromEndpoint = candidate.compat.swapped ? { ...candidate.targetEndpoint } : { ...pendingWire };
         const toEndpoint = candidate.compat.swapped ? { ...pendingWire } : { ...candidate.targetEndpoint };
         const analogConnection = candidate.compat.kind === "analog";
         const duplicate = circuit.wires.some((w) => (w.mode ?? "wire") === "wire" && endpointsMatch(w, fromEndpoint, toEndpoint, analogConnection));
         if (!duplicate) {
             snapshot();
+            stabilizeCircuitNetWireColors(circuit);
             circuit.wires = circuit.wires.filter((w) => !(w.mode === "air" && endpointsMatch(w, fromEndpoint, toEndpoint, true)));
-            const orientedPoints = candidate.compat.swapped
+            const orientedPoints = simplifyOrthogonalPolyline(candidate.compat.swapped
                 ? [...fullFromSourceToTarget].reverse()
-                : fullFromSourceToTarget;
-            const bends = orientedPoints.slice(1, -1).map((pt) => ({ x: pt.x, y: pt.y }));
+                : fullFromSourceToTarget);
+            const corners = routeCornerHandles(orientedPoints);
+            const bends = corners.length > 0
+                ? corners
+                : orientedPoints.length >= 2
+                    ? [{
+                            x: (orientedPoints[0].x + orientedPoints[orientedPoints.length - 1].x) / 2,
+                            y: (orientedPoints[0].y + orientedPoints[orientedPoints.length - 1].y) / 2,
+                        }]
+                    : [];
             const usedWireIds = new Set(circuit.wires.map((item) => item.id));
             circuit.wires.push({
                 id: createStableId("wire", usedWireIds),
@@ -2522,15 +3150,27 @@ export function createLogicEditor(options) {
                 mode: "wire",
                 bendPoints: bends,
             });
+            stabilizeCircuitNetWireColors(circuit);
             pruneSatisfiedAirwires();
             persistProject();
         }
         cancelPendingConnection();
-        renderAll();
+        svg.querySelectorAll(`.logicPin[data-component-id="${fromEndpoint.componentId}"][data-pin="${fromEndpoint.pinId}"], .logicPin[data-component-id="${toEndpoint.componentId}"][data-pin="${toEndpoint.pinId}"]`).forEach((c) => {
+            c.classList.add("connected");
+            c.classList.remove("unconnected");
+        });
+        evaluation = evaluateCurrent();
+        refreshWireLayerDom();
+        syncSelectionDom();
+        updateCanvasDynamicDom();
+        renderProperties();
+        spreadsheetDock.refresh();
+        winMgr.updateAll();
+        updateStatus();
         flashStatus("Проведено Т-з’єднання до вузла");
         return true;
     }
-    function buildPendingWirePreviewPath(source, cursor) {
+    function buildPendingWirePreviewState(source, cursor) {
         const from = getPinPosition(source, pendingWire.pinId, project);
         let snappedPinPos = null;
         let targetPinDir = null;
@@ -2550,11 +3190,183 @@ export function createLogicEditor(options) {
         }
         if (pendingWireMode === "air") {
             const airTarget = snappedPinPos ?? { x: snap(cursor.x), y: snap(cursor.y) };
-            return straightPath(from, airTarget);
+            return { d: straightPath(from, airTarget), touchPoint: snappedPinPos };
         }
         const sourceDir = getPinExitDirection(source, pendingWire.pinId);
-        const previewPoints = routeLiveWirePreview(from, pendingBends, cursor, Math.max(5, gridStep), snappedPinPos, sourceDir, targetPinDir);
-        return orthogonalPathFromPoints(previewPoints);
+        const pinKeys = new Set([`${source.id}:${pendingWire.pinId}`]);
+        if (hoveredPin && hoveredComponent) {
+            pinKeys.add(`${hoveredPin.componentId}:${hoveredPin.pinId}`);
+        }
+        const previewCtx = buildRoutingContext(undefined, pinKeys);
+        // Keep the approach the user was drawing: when snapping onto a target with no manual
+        // bends, reuse the corners of the last free preview instead of re-routing from scratch.
+        let approachBends = null;
+        if (snappedPinPos && pendingBends.length === 0 && lastFreePreviewPoints && lastFreePreviewPoints.length >= 3) {
+            const tail = lastFreePreviewPoints[lastFreePreviewPoints.length - 1];
+            if (Math.hypot(tail.x - snappedPinPos.x, tail.y - snappedPinPos.y) <= Math.max(30, effectiveWireGrid() * 3)) {
+                const corners = routeCornerHandles(lastFreePreviewPoints);
+                if (corners.length > 0)
+                    approachBends = corners;
+            }
+        }
+        const previewPoints = routeLiveWirePreview(from, approachBends ?? pendingBends, cursor, effectiveWireGrid(), snappedPinPos, sourceDir, targetPinDir, previewCtx);
+        if (snappedPinPos) {
+            snapApproachBends = approachBends;
+        }
+        else {
+            snapApproachBends = null;
+            lastFreePreviewPoints = previewPoints;
+        }
+        return {
+            d: orthogonalPathFromPoints(previewPoints),
+            touchPoint: snappedPinPos,
+        };
+    }
+    function buildPendingWirePreviewPath(source, cursor) {
+        return buildPendingWirePreviewState(source, cursor).d;
+    }
+    function syncTouchIndicatorDots(points) {
+        let layer = svg.querySelector(".logicTouchIndicatorLayer");
+        if (!points.length) {
+            if (layer)
+                layer.innerHTML = "";
+            return;
+        }
+        if (!layer) {
+            layer = svgElement("g", { class: "logicTouchIndicatorLayer", "pointer-events": "none" });
+            svg.appendChild(layer);
+        }
+        const unique = [];
+        for (const pt of points) {
+            if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y))
+                continue;
+            if (unique.some((u) => Math.hypot(u.x - pt.x, u.y - pt.y) <= 1.5))
+                continue;
+            unique.push({ x: pt.x, y: pt.y });
+        }
+        layer.innerHTML = "";
+        const symScale = getCircuitSymbolScale(project, currentCircuitId);
+        const dotScale = symScale < 1 ? Math.max(0.78, symScale) : 1;
+        for (const pt of unique) {
+            layer.appendChild(svgElement("circle", {
+                cx: Number(pt.x.toFixed(2)),
+                cy: Number(pt.y.toFixed(2)),
+                r: Number((3.4 * dotScale).toFixed(2)),
+                class: "logicWireTouchDot",
+            }));
+        }
+    }
+    function computeComponentTouchPoints(candidates, ignoreIds) {
+        return perfMeasure("computeComponentTouchPoints", () => computeComponentTouchPointsImpl(candidates, ignoreIds));
+    }
+    function computeComponentTouchPointsImpl(candidates, ignoreIds) {
+        const circuit = currentCircuit();
+        const touchPoints = [];
+        const wireNetIds = computeWireNetIds(circuit);
+        const routedGeometries = [];
+        for (const w of circuit.wires) {
+            if (w.mode === "air")
+                continue;
+            if (ignoreIds.has(w.from.componentId) || ignoreIds.has(w.to.componentId))
+                continue;
+            const fPos = resolveWireEndpointPosition(circuit, w.from);
+            const tPos = resolveWireEndpointPosition(circuit, w.to);
+            if (!fPos || !tPos)
+                continue;
+            const fc = circuit.components.find((c) => c.id === w.from.componentId);
+            const tc = circuit.components.find((c) => c.id === w.to.componentId);
+            const handles = Array.isArray(w.bendPoints) && w.bendPoints.length
+                ? w.bendPoints.filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y))
+                : fc && tc
+                    ? routeWireComponentEndpoints(fc, w.from.pinId, tc, w.to.pinId, w.id)
+                    : defaultWireBendPoints(fPos, tPos, effectiveWireGrid());
+            routedGeometries.push({
+                id: w.id,
+                netId: wireNetIds.get(w.id) ?? w.id,
+                points: orthogonalRoutePoints(fPos, handles, tPos),
+                wire: w,
+            });
+        }
+        for (const compA of candidates) {
+            const pinsA = getComponentPins(compA, project);
+            const touchedNetsForComp = new Set();
+            for (const pinA of pinsA) {
+                const posA = getPinPosition(compA, pinA.id, project);
+                let matchedPin = false;
+                for (const w of circuit.wires) {
+                    if (w.mode === "air")
+                        continue;
+                    for (const [ep, otherEp] of [
+                        [w.from, w.to],
+                        [w.to, w.from],
+                    ]) {
+                        if (!isFreeWireEndpoint(ep))
+                            continue;
+                        if (Math.hypot((ep.freeX ?? 0) - posA.x, (ep.freeY ?? 0) - posA.y) > 6)
+                            continue;
+                        if (otherEp.componentId === compA.id)
+                            continue;
+                        if (!isFreeWireEndpoint(otherEp)) {
+                            const otherComp = circuit.components.find((c) => c.id === otherEp.componentId);
+                            const otherPin = otherComp
+                                ? getComponentPins(otherComp, project).find((p) => p.id === otherEp.pinId)
+                                : undefined;
+                            if (!otherPin || !resolveWireConnection(pinA, otherPin).ok)
+                                continue;
+                        }
+                        touchPoints.push({ x: Number(ep.freeX), y: Number(ep.freeY) });
+                        matchedPin = true;
+                    }
+                }
+                for (const compB of circuit.components) {
+                    if (ignoreIds.has(compB.id) || compB.id === compA.id)
+                        continue;
+                    const pinsB = getComponentPins(compB, project);
+                    for (const pinB of pinsB) {
+                        const posB = getPinPosition(compB, pinB.id, project);
+                        if (Math.hypot(posA.x - posB.x, posA.y - posB.y) > 2.5)
+                            continue;
+                        if (!resolveWireConnection(pinA, pinB).ok)
+                            continue;
+                        touchPoints.push({ x: posB.x, y: posB.y });
+                        matchedPin = true;
+                    }
+                }
+                if (matchedPin || !routedGeometries.length)
+                    continue;
+                const hit = findNearestWireSegmentHit(posA, routedGeometries, 3, Math.min(STANDARD_GRID_UNITS, effectiveWireGrid()));
+                if (!hit || touchedNetsForComp.has(hit.netId))
+                    continue;
+                const targetGeom = routedGeometries.find((g) => g.id === hit.wireId);
+                if (!targetGeom || targetGeom.points.length < 2)
+                    continue;
+                let bestDist = Infinity;
+                let snappedHit = { x: posA.x, y: posA.y };
+                for (let i = 1; i < targetGeom.points.length; i += 1) {
+                    const a = targetGeom.points[i - 1];
+                    const b = targetGeom.points[i];
+                    const px = clamp(posA.x, Math.min(a.x, b.x), Math.max(a.x, b.x));
+                    const py = clamp(posA.y, Math.min(a.y, b.y), Math.max(a.y, b.y));
+                    const d = Math.hypot(posA.x - px, posA.y - py);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        snappedHit = { x: px, y: py };
+                    }
+                }
+                if (bestDist > 2.5)
+                    continue;
+                const compatibleWithWire = [targetGeom.wire.from, targetGeom.wire.to].some((ep) => {
+                    const candComp = circuit.components.find((c) => c.id === ep.componentId);
+                    const candPin = candComp ? getComponentPins(candComp, project).find((p) => p.id === ep.pinId) : undefined;
+                    return Boolean(candPin && resolveWireConnection(pinA, candPin).ok);
+                });
+                if (compatibleWithWire) {
+                    touchedNetsForComp.add(hit.netId);
+                    touchPoints.push(snappedHit);
+                }
+            }
+        }
+        return touchPoints;
     }
     function updateWirePreview() {
         if (!pendingWire || !wireCursor || !wirePreviewPath)
@@ -2562,15 +3374,139 @@ export function createLogicEditor(options) {
         const source = currentCircuit().components.find((item) => item.id === pendingWire.componentId);
         if (!source)
             return;
-        wirePreviewPath.setAttribute("d", buildPendingWirePreviewPath(source, wireCursor));
+        const state = buildPendingWirePreviewState(source, wireCursor);
+        wirePreviewPath.setAttribute("d", state.d);
+        syncTouchIndicatorDots(state.touchPoint ? [state.touchPoint] : []);
+    }
+    function applyDraggedWireOrigin(wo, wire, fromMoved, toMoved, snappedDx, snappedDy, liveDragPreview = false) {
+        // Translate internal wires during dragging for speed. On drop, auto
+        // routes must reconsider stationary obstacles in their new location.
+        if (fromMoved && toMoved && (liveDragPreview || !wo.wasAutoDefault)) {
+            const shifted = wo.bendPoints.map((point) => ({
+                x: point.x + snappedDx,
+                y: point.y + snappedDy,
+            }));
+            if (wo.wasAutoDefault)
+                autoAssignedBends.add(shifted);
+            wire.bendPoints = shifted;
+            return;
+        }
+        if (wo.wasAutoDefault) {
+            const fromComp = findComponentFast(wire.from.componentId);
+            const toComp = findComponentFast(wire.to.componentId);
+            if (fromComp && toComp) {
+                const circuit = currentCircuit();
+                const useFastLiveRoute = liveDragPreview && (circuit.components.length > 24 ||
+                    circuit.wires.length > 32 ||
+                    (dragState?.wireOrigins.length ?? 0) > 3);
+                if (useFastLiveRoute) {
+                    const fromPos = getPinPosition(fromComp, wire.from.pinId, project);
+                    const toPos = getPinPosition(toComp, wire.to.pinId, project);
+                    const fromDir = getPinExitDirection(fromComp, wire.from.pinId);
+                    const toDir = getPinExitDirection(toComp, wire.to.pinId);
+                    const quickBends = routeWireWithPinDirections(fromPos, toPos, fromDir, toDir, effectiveWireGrid());
+                    autoAssignedBends.add(quickBends);
+                    wire.bendPoints = quickBends;
+                }
+                else {
+                    wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId, wire.id);
+                }
+            }
+            return;
+        }
+        const nextBends = wo.bendPoints.map((point) => ({ x: point.x, y: point.y }));
+        if (fromMoved && nextBends.length > 0) {
+            const b0 = nextBends[0];
+            const nextPt = nextBends.length >= 2 ? nextBends[1] : wo.origToPos;
+            if (Math.abs(b0.x - wo.origFromPos.x) <= 1.5 && Math.abs(b0.y - nextPt.y) <= 1.5) {
+                b0.x = wo.bendPoints[0].x + snappedDx;
+            }
+            else if (Math.abs(b0.y - wo.origFromPos.y) <= 1.5 && Math.abs(b0.x - nextPt.x) <= 1.5) {
+                b0.y = wo.bendPoints[0].y + snappedDy;
+            }
+        }
+        if (toMoved && nextBends.length > 0) {
+            const lastIdx = nextBends.length - 1;
+            const bL = nextBends[lastIdx];
+            const prevPt = lastIdx >= 1 ? nextBends[lastIdx - 1] : wo.origFromPos;
+            if (Math.abs(bL.x - wo.origToPos.x) <= 1.5 && Math.abs(bL.y - prevPt.y) <= 1.5) {
+                bL.x = wo.bendPoints[lastIdx].x + snappedDx;
+            }
+            else if (Math.abs(bL.y - wo.origToPos.y) <= 1.5 && Math.abs(bL.x - prevPt.x) <= 1.5) {
+                bL.y = wo.bendPoints[lastIdx].y + snappedDy;
+            }
+        }
+        wire.bendPoints = nextBends;
+    }
+    function formatStatusRightText(circuit) {
+        const routedCount = circuit.wires.filter((wire) => wire.mode !== "air").length;
+        const connectionCount = circuit.wires.filter((wire) => wire.mode === "air" && !isAirwireSatisfied(wire)).length;
+        const zoomPct = Math.round((1400 / viewport.width) * 100);
+        return `${circuit.components.length} ${tr("ел.", "pts")} · ${routedCount} ${tr("др.", "wires")}${connectionCount ? ` · ${connectionCount} net` : ""} · ${tr("Зум полотна", "Canvas zoom")}: ${zoomPct}%`;
+    }
+    function syncGridLod() {
+        if (!showGrid)
+            return;
+        const patStep = gridStep <= 1 ? 10 : gridStep;
+        const pxPerMinor = (patStep / Math.max(1, viewport.width)) * Math.max(1, svg.clientWidth || 1200);
+        const bgRect = svg.querySelector(":scope > .logicCanvasBackground");
+        if (bgRect) {
+            const wantMinorDots = pxPerMinor >= 5.5;
+            if (wantMinorDots) {
+                if (bgRect.getAttribute("fill") !== "url(#logicGridSmall)") {
+                    bgRect.setAttribute("fill", "url(#logicGridSmall)");
+                    bgRect.classList.remove("logicGridBg");
+                }
+            }
+            else if (bgRect.hasAttribute("fill")) {
+                bgRect.removeAttribute("fill");
+                bgRect.classList.add("logicGridBg");
+            }
+        }
+        const majorRect = svg.querySelector(":scope > .logicGridMajorLayer");
+        if (majorRect) {
+            const hideMajor = pxPerMinor * 5 < 6.5;
+            const wantDisplay = hideMajor ? "none" : "";
+            if (majorRect.style.display !== wantDisplay) {
+                majorRect.style.display = wantDisplay;
+            }
+        }
+    }
+    function markCanvasNavigating() {
+        svg.classList.add("isNavigating");
+        wheelZoomActiveUntil = performance.now() + 140;
+        if (navIdleTimer != null)
+            window.clearTimeout(navIdleTimer);
+        navIdleTimer = window.setTimeout(() => {
+            navIdleTimer = null;
+            if (!panState) {
+                svg.classList.remove("isNavigating");
+            }
+        }, 150);
     }
     function applyViewportTransform() {
         svg.setAttribute("viewBox", `${viewport.x} ${viewport.y} ${viewport.width} ${viewport.height}`);
-        hudZoomValue.textContent = `${Math.round((1400 / viewport.width) * 100)}%`;
+        syncGridLod();
+        const zoomPct = Math.round((1400 / viewport.width) * 100);
+        hudZoomValue.textContent = `${zoomPct}%`;
+        const circuit = currentCircuit();
+        if (circuit) {
+            statusRight.textContent = formatStatusRightText(circuit);
+        }
+    }
+    function scheduleViewportTransform() {
+        if (viewportFramePending)
+            return;
+        viewportFramePending = true;
+        window.requestAnimationFrame(() => {
+            viewportFramePending = false;
+            applyViewportTransform();
+        });
     }
     function onCanvasWheel(event) {
         event.preventDefault();
         event.stopPropagation();
+        markCanvasNavigating();
         const rect = svg.getBoundingClientRect();
         const scaleX = viewport.width / Math.max(1, rect.width);
         const scaleY = viewport.height / Math.max(1, rect.height);
@@ -2581,13 +3517,13 @@ export function createLogicEditor(options) {
             const dy = event.shiftKey && Math.abs(event.deltaX) < 0.5 ? 0 : event.deltaY;
             viewport.x += dx * scaleX;
             viewport.y += dy * scaleY;
-            applyViewportTransform();
+            scheduleViewportTransform();
             return;
         }
         // Smooth zoom anchored on the cursor with zero DOM rebuild.
         const worldBefore = screenToWorld(event.clientX, event.clientY);
         const factor = Math.exp(clamp(event.deltaY, -120, 120) * 0.0022);
-        const nextWidth = clamp(viewport.width * factor, 420, 16000);
+        const nextWidth = clamp(viewport.width * factor, 90, 16000);
         const nextHeight = nextWidth * (viewport.height / viewport.width);
         const rx = (event.clientX - rect.left) / Math.max(1, rect.width);
         const ry = (event.clientY - rect.top) / Math.max(1, rect.height);
@@ -2595,7 +3531,7 @@ export function createLogicEditor(options) {
         viewport.height = nextHeight;
         viewport.x = worldBefore.x - rx * nextWidth;
         viewport.y = worldBefore.y - ry * nextHeight;
-        applyViewportTransform();
+        scheduleViewportTransform();
     }
     function onCanvasDoubleClick(event) {
         const target = event.target;
@@ -2625,17 +3561,26 @@ export function createLogicEditor(options) {
             const wire = currentCircuit().wires.find((item) => item.id === selectedWireId);
             if (wire)
                 openWireColorMenu(wire, event.clientX, event.clientY);
-            renderCanvas();
+            syncSelectionDom();
             renderProperties();
             updateStatus();
             return;
         }
+        if (target.closest("[data-momentary-press], [data-logic-toggle], [data-dip-bit]"))
+            return;
         const componentNode = target.closest("[data-component-id]");
         if (!componentNode)
             return;
         const component = currentCircuit().components.find((item) => item.id === componentNode.dataset.componentId);
-        if (component)
-            openComponentDoubleAction(component, event);
+        if (!component)
+            return;
+        if (TOGGLE_ON_CLICK_KINDS.has(component.kind) ||
+            component.kind === "A_PUSH_BUTTON" ||
+            component.kind === "BUTTON" ||
+            component.kind === "DIP4") {
+            return;
+        }
+        openComponentDoubleAction(component, event);
     }
     function openComponentDoubleAction(component, event) {
         if (component && openBenchInstrumentForComponent(component)) {
@@ -2703,8 +3648,9 @@ export function createLogicEditor(options) {
                 beginColorEdit();
                 input.value = color;
                 applyNetWireColor(wire, color);
+                netColorCache = null;
                 persistProject();
-                renderCanvas();
+                updateCanvasDynamicDom();
             });
             presets.appendChild(preset);
         });
@@ -2723,22 +3669,28 @@ export function createLogicEditor(options) {
         input.addEventListener("input", () => {
             beginColorEdit();
             applyNetWireColor(wire, input.value);
+            netColorCache = null;
             persistProject();
-            renderCanvas();
+            updateCanvasDynamicDom();
         });
         reset.addEventListener("click", (event) => {
             event.stopPropagation();
             beginColorEdit();
             applyNetWireColor(wire, undefined);
+            stabilizeCircuitNetWireColors(currentCircuit());
+            netColorCache = null;
             persistProject();
             closeWireColorPopover();
-            renderCanvas();
+            updateCanvasDynamicDom();
             renderProperties();
         });
         done.addEventListener("click", (event) => {
             event.stopPropagation();
             closeWireColorPopover();
-            renderAll();
+            netColorCache = null;
+            updateCanvasDynamicDom();
+            renderProperties();
+            updateStatus();
         });
         window.setTimeout(() => input.focus(), 0);
     }
@@ -2799,8 +3751,8 @@ export function createLogicEditor(options) {
             component.props.tolerancePercent = Math.max(0, Math.min(100, Number(incrementInput.value) || 0));
             resetAnalogHistory(component);
             persistProject();
-            renderAll();
             closeDialog();
+            refreshComponentsInPlace([component], false);
         };
         nominalInput.addEventListener("input", () => {
             nominalInput.classList.remove("invalid");
@@ -2864,12 +3816,10 @@ export function createLogicEditor(options) {
         const sourcePin = sourceComponent ? getComponentPins(sourceComponent, project).find((item) => item.id === pendingWire.pinId) : undefined;
         if (!sourceComponent || !sourcePin) {
             cancelPendingConnection();
-            renderCanvas();
             return;
         }
         if (sameEndpoint(pendingWire, endpoint)) {
             cancelPendingConnection();
-            renderCanvas();
             flashStatus("Побудову з’єднання скасовано");
             return;
         }
@@ -2883,12 +3833,10 @@ export function createLogicEditor(options) {
         const fromEndpoint = compat.swapped ? { ...endpoint } : { ...pendingWire };
         const toEndpoint = compat.swapped ? { ...pendingWire } : { ...endpoint };
         const analogConnection = compat.kind === "analog";
-        const orderedBends = compat.swapped ? [...pendingBends].reverse() : pendingBends;
         const mode = pendingWireMode;
         const duplicate = currentCircuit().wires.some((wire) => (wire.mode ?? "wire") === mode && endpointsMatch(wire, fromEndpoint, toEndpoint, analogConnection));
         if (mode === "air" && routedEndpointsConnected(fromEndpoint, toEndpoint)) {
             cancelPendingConnection();
-            renderCanvas();
             flashStatus("Ці контакти вже з’єднані прокладеним дротом");
             return;
         }
@@ -2899,6 +3847,34 @@ export function createLogicEditor(options) {
             if (mode === "wire") {
                 currentCircuit().wires = currentCircuit().wires.filter((wire) => !(wire.mode === "air" && endpointsMatch(wire, fromEndpoint, toEndpoint, true)));
             }
+            let resolvedBendPoints;
+            if (mode === "wire" && pendingBends.length === 0 && snapApproachBends && snapApproachBends.length > 0) {
+                pendingBends = snapApproachBends.map((p) => ({ x: p.x, y: p.y }));
+            }
+            if (mode === "wire") {
+                if (pendingBends.length > 0) {
+                    const drawFromPos = getPinPosition(sourceComponent, pendingWire.pinId, project);
+                    const drawToPos = getPinPosition(component, endpoint.pinId, project);
+                    const adjustedBends = alignManualBendsToPins(drawFromPos, pendingBends, drawToPos, effectiveWireGrid());
+                    const drawnPoly = orthogonalRoutePoints(drawFromPos, adjustedBends, drawToPos);
+                    const orientedPoly = compat.swapped ? [...drawnPoly].reverse() : drawnPoly;
+                    const corners = routeCornerHandles(orientedPoly);
+                    if (corners.length > 0) {
+                        resolvedBendPoints = corners;
+                    }
+                    else {
+                        const fromPos = getPinPosition(fromComponent, fromEndpoint.pinId, project);
+                        const toPos = getPinPosition(toComponent, toEndpoint.pinId, project);
+                        resolvedBendPoints = [{ x: (fromPos.x + toPos.x) / 2, y: (fromPos.y + toPos.y) / 2 }];
+                    }
+                }
+                else {
+                    resolvedBendPoints = routeWireComponentEndpoints(fromComponent, fromEndpoint.pinId, toComponent, toEndpoint.pinId);
+                }
+            }
+            if (mode === "wire") {
+                stabilizeCircuitNetWireColors(currentCircuit());
+            }
             const usedWireIds = new Set(currentCircuit().wires.map((item) => item.id));
             currentCircuit().wires.push({
                 id: createStableId("wire", usedWireIds),
@@ -2906,21 +3882,32 @@ export function createLogicEditor(options) {
                 to: { ...toEndpoint },
                 mode,
                 netName: mode === "air" ? nextNetName() : undefined,
-                bendPoints: mode === "wire"
-                    ? (orderedBends.length
-                        ? orderedBends.map((point) => ({ x: snap(point.x), y: snap(point.y) }))
-                        : routeWireComponentEndpoints(fromComponent, fromEndpoint.pinId, toComponent, toEndpoint.pinId))
-                    : undefined,
+                bendPoints: resolvedBendPoints,
             });
             if (mode === "wire")
                 pruneSatisfiedAirwires();
+            if (mode === "wire")
+                stabilizeCircuitNetWireColors(currentCircuit());
             persistProject();
+            if (mode === "wire") {
+                svg.querySelectorAll(`.logicPin[data-component-id="${fromEndpoint.componentId}"][data-pin="${fromEndpoint.pinId}"], .logicPin[data-component-id="${toEndpoint.componentId}"][data-pin="${toEndpoint.pinId}"]`).forEach((c) => {
+                    c.classList.add("connected");
+                    c.classList.remove("unconnected");
+                });
+            }
         }
         cancelPendingConnection();
-        renderAll();
+        evaluation = evaluateCurrent();
+        refreshWireLayerDom();
+        syncSelectionDom();
+        updateCanvasDynamicDom();
+        renderProperties();
+        spreadsheetDock.refresh();
+        winMgr.updateAll();
+        updateStatus();
     }
     function startConnection(endpoint, mode) {
-        const component = currentCircuit().components.find((item) => item.id === endpoint.componentId);
+        const component = findComponentFast(endpoint.componentId);
         const pin = component ? getComponentPins(component, project).find((item) => item.id === endpoint.pinId) : undefined;
         if (!component || !pin)
             return;
@@ -2928,22 +3915,53 @@ export function createLogicEditor(options) {
         pendingWire = { ...endpoint };
         pendingWireMode = mode;
         pendingBends = [];
+        pendingBendUndo = [];
+        lastFreePreviewPoints = null;
+        snapApproachBends = null;
         tool = "wire";
         svg.classList.add("wireMode");
         wireCursor = getPinPosition(component, endpoint.pinId, project);
         flashStatus(mode === "air"
             ? tr("Connection line: виберіть другий сумісний контакт (Esc — скасувати)", "Connection line: select second compatible pin (Esc — cancel)")
             : tr("Дріт: клік по контакту завершує, клік по порожньому полю додає згин (Esc — скасувати)", "Wire: click a pin to connect, click empty sheet to add bend (Esc — cancel)"));
-        renderCanvas();
+        syncSelectionDom();
+        const symScale = getCircuitSymbolScale(project, currentCircuitId);
+        const pinScale = symScale < 1 ? Math.max(0.75, symScale) : 1;
+        const activeCircle = svg.querySelector(`.logicPin[data-component-id="${endpoint.componentId}"][data-pin="${endpoint.pinId}"]`);
+        if (activeCircle) {
+            activeCircle.setAttribute("r", String(Number((3.4 * pinScale).toFixed(2))));
+        }
+        wirePreviewPath?.remove();
+        const wireLayer = svg.querySelector(".logicWireLayer");
+        if (wireLayer && wireCursor) {
+            const previewState = buildPendingWirePreviewState(component, wireCursor);
+            const preview = svgElement("path", { d: previewState.d, class: `logicWirePreview${pendingWireMode === "air" ? " air" : ""}` });
+            wirePreviewPath = preview;
+            wireLayer.appendChild(preview);
+            if (previewState.touchPoint)
+                syncTouchIndicatorDots([previewState.touchPoint]);
+        }
+        else {
+            renderCanvas();
+        }
         updateStatus();
     }
     function cancelPendingConnection() {
+        if (pendingWire) {
+            const prevCircle = svg.querySelector(`.logicPin[data-component-id="${pendingWire.componentId}"][data-pin="${pendingWire.pinId}"]`);
+            if (prevCircle && !prevCircle.classList.contains("net-highlighted")) {
+                prevCircle.setAttribute("r", "0");
+            }
+        }
+        wirePreviewPath?.remove();
         pendingWire = null;
         pendingWireMode = "wire";
         pendingBends = [];
+        pendingBendUndo = [];
         wirePreviewPath = null;
         wireCursor = null;
         clearHoveredPin();
+        syncTouchIndicatorDots([]);
         tool = "select";
         svg.classList.remove("wireMode");
     }
@@ -2966,6 +3984,9 @@ export function createLogicEditor(options) {
             inUseSelect.value = previous;
     }
     function renderAll() {
+        perfMeasure("renderAll (все)", renderAllImpl);
+    }
+    function renderAllImpl() {
         evaluation = evaluateCurrent();
         const curFmt = currentCircuit().sheetFormat ?? "A3";
         if (sheetFormatSelect.value !== curFmt)
@@ -3004,6 +4025,134 @@ export function createLogicEditor(options) {
             }
         });
     }
+    function populateWireLayer(wireLayer, highlightedWireIdsOverride, hasActiveHighlightOverride) {
+        return perfMeasure("populateWireLayer (дроти)", () => populateWireLayerImpl(wireLayer, highlightedWireIdsOverride, hasActiveHighlightOverride));
+    }
+    function populateWireLayerImpl(wireLayer, highlightedWireIdsOverride, hasActiveHighlightOverride) {
+        const circuit = currentCircuit();
+        let highlightedWireIds = highlightedWireIdsOverride;
+        let hasActiveHighlight = hasActiveHighlightOverride;
+        if (!highlightedWireIds) {
+            if (highlightedNetId) {
+                const nets = extractCircuitNets(project, currentCircuitId, evaluation);
+                const activeNet = nets.find((n) => n.netId === highlightedNetId);
+                highlightedWireIds = new Set(activeNet?.wireIds ?? []);
+                hasActiveHighlight = Boolean(activeNet);
+            }
+            else {
+                highlightedWireIds = new Set();
+                hasActiveHighlight = false;
+            }
+        }
+        const connectedPinKeys = new Set();
+        const wireNetIds = computeWireNetIds(circuit);
+        const netColors = assignDistinctNetWireColors(circuit, wireNetIds, theme === "dark");
+        const routedWires = circuit.wires.filter((item) => item.mode !== "air");
+        const routedWireGeometry = [];
+        const routedWirePoints = new Map();
+        for (const wire of routedWires) {
+            if (!isFreeWireEndpoint(wire.from))
+                connectedPinKeys.add(`${wire.from.componentId}:${wire.from.pinId}`);
+            if (!isFreeWireEndpoint(wire.to))
+                connectedPinKeys.add(`${wire.to.componentId}:${wire.to.pinId}`);
+            const from = resolveWireEndpointPosition(circuit, wire.from);
+            const to = resolveWireEndpointPosition(circuit, wire.to);
+            if (!from || !to)
+                continue;
+            const fromComponent = findComponentFast(wire.from.componentId);
+            const toComponent = findComponentFast(wire.to.componentId);
+            const handles = Array.isArray(wire.bendPoints) && wire.bendPoints.length
+                ? wire.bendPoints.filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y))
+                : fromComponent && toComponent
+                    ? routeWireComponentEndpoints(fromComponent, wire.from.pinId, toComponent, wire.to.pinId, wire.id)
+                    : defaultWireBendPoints(from, to, effectiveWireGrid());
+            if (!wire.bendPoints?.length && handles.length) {
+                // Freeze the auto-route once so later renders never re-run the expensive router.
+                const frozen = handles.map((p) => ({ x: p.x, y: p.y }));
+                autoAssignedBends.add(frozen);
+                wire.bendPoints = frozen;
+            }
+            const points = orthogonalRoutePoints(from, handles, to);
+            routedWirePoints.set(wire.id, points);
+            routedWireGeometry.push({
+                id: wire.id,
+                netId: wireNetIds.get(wire.id) ?? wire.id,
+                points,
+            });
+        }
+        const { crossingsByWire, junctions } = detectWireCrossingsAndJunctions(routedWireGeometry);
+        const floatingWireIdSet = floatingPaste ? new Set(floatingPaste.wireIds) : null;
+        const floatingNetIds = floatingWireIdSet ? new Set() : null;
+        if (floatingWireIdSet && floatingNetIds) {
+            for (const rw of routedWireGeometry) {
+                if (floatingWireIdSet.has(rw.id))
+                    floatingNetIds.add(rw.netId);
+            }
+        }
+        for (const wire of circuit.wires.filter((item) => item.mode === "air"))
+            wireLayer.appendChild(renderWire(wire));
+        for (const wire of routedWires) {
+            const pts = routedWirePoints.get(wire.id);
+            const strokeColor = resolveRoutedWireStrokeColor(wire, wireNetIds, netColors);
+            const wg = renderWire(wire, crossingsByWire.get(wire.id) ?? [], pts, strokeColor);
+            if (highlightedWireIds.has(wire.id))
+                wg.classList.add("net-highlighted");
+            wireLayer.appendChild(wg);
+            if (wire.netName && wire.netName.trim() && pts && pts.length >= 2) {
+                const flagSvg = renderWireNetFlagSvg(wire, pts, highlightedWireIds.has(wire.id));
+                if (floatingWireIdSet?.has(wire.id))
+                    flagSvg.setAttribute("data-floating-paste", "1");
+                wireLayer.appendChild(flagSvg);
+            }
+        }
+        for (const dot of junctions) {
+            const isHighlightedJunction = Boolean(hasActiveHighlight && routedWireGeometry.some((rw) => rw.netId === dot.netId && highlightedWireIds.has(rw.id)));
+            const junctionNetColor = netColors.get(dot.netId);
+            const dotEl = svgElement("circle", {
+                cx: dot.x,
+                cy: dot.y,
+                r: 3.4,
+                class: `logicJunctionDot${isHighlightedJunction ? " net-highlighted" : ""}`,
+                "data-net-id": dot.netId,
+            });
+            if (floatingNetIds?.has(dot.netId)) {
+                dotEl.setAttribute("data-floating-paste", "1");
+            }
+            if (!isHighlightedJunction && junctionNetColor) {
+                dotEl.setAttribute("style", `fill: ${junctionNetColor}`);
+            }
+            wireLayer.appendChild(dotEl);
+        }
+        let initialTouchPoints = [];
+        if (pendingWire && wireCursor) {
+            const source = circuit.components.find((item) => item.id === pendingWire.componentId);
+            if (source) {
+                const previewState = buildPendingWirePreviewState(source, wireCursor);
+                const preview = svgElement("path", { d: previewState.d, class: `logicWirePreview${pendingWireMode === "air" ? " air" : ""}` });
+                wirePreviewPath = preview;
+                wireLayer.appendChild(preview);
+                if (previewState.touchPoint)
+                    initialTouchPoints = [previewState.touchPoint];
+            }
+        }
+        else {
+            wirePreviewPath = null;
+        }
+        return { connectedPinKeys, initialTouchPoints };
+    }
+    function refreshWireLayerDom() {
+        perfMeasure("refreshWireLayerDom", refreshWireLayerDomImpl);
+    }
+    function refreshWireLayerDomImpl() {
+        const existing = svg.querySelector(".logicWireLayer");
+        if (!existing) {
+            renderCanvas();
+            return;
+        }
+        wireStructureVersion += 1;
+        existing.innerHTML = "";
+        populateWireLayer(existing);
+    }
     function applyUprightText(node, component, x, y) {
         const rot = component.rotation ?? 0;
         if (rot !== 0) {
@@ -3012,7 +4161,13 @@ export function createLogicEditor(options) {
         return node;
     }
     function renderCanvas() {
+        perfMeasure("renderCanvas (повний рендер)", renderCanvasImpl);
+    }
+    function renderCanvasImpl() {
+        wireStructureVersion += 1;
         const circuit = currentCircuit();
+        const isLargeCircuit = circuit.components.length >= 60;
+        svg.classList.toggle("largeCircuit", isLargeCircuit);
         svg.setAttribute("viewBox", `${viewport.x} ${viewport.y} ${viewport.width} ${viewport.height}`);
         svg.innerHTML = "";
         const patStep = gridStep <= 1 ? 10 : gridStep;
@@ -3020,14 +4175,33 @@ export function createLogicEditor(options) {
         const dotRadius = patStep <= 5 ? "0.5" : patStep <= 10 ? "0.65" : "0.8";
         const majorRadius = patStep <= 5 ? "0.95" : patStep <= 10 ? "1.15" : "1.35";
         const defs = svgElement("defs");
-        defs.innerHTML = `
-      <pattern id="logicGridSmall" width="${patStep}" height="${patStep}" patternUnits="userSpaceOnUse"><rect width="${patStep}" height="${patStep}" class="logicGridBg"/><circle cx="0" cy="0" r="${dotRadius}" class="logicGridDot"${showGrid ? "" : ' opacity="0"'}/></pattern>
-      <pattern id="logicGridMajor" width="${majorStep}" height="${majorStep}" patternUnits="userSpaceOnUse"><rect width="${majorStep}" height="${majorStep}" fill="url(#logicGridSmall)"/><circle cx="0" cy="0" r="${majorRadius}" class="logicGridDot logicGridMajorDot"${showGrid ? "" : ' opacity="0"'}/></pattern>
-      <filter id="logicShadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="2" stdDeviation="2" flood-opacity=".18"/></filter>
+        defs.innerHTML = `${showGrid ? `
+      <pattern id="logicGridSmall" width="${patStep}" height="${patStep}" patternUnits="userSpaceOnUse"><rect width="${patStep}" height="${patStep}" class="logicGridBg"/><circle cx="0" cy="0" r="${dotRadius}" class="logicGridDot"/><circle cx="${patStep}" cy="0" r="${dotRadius}" class="logicGridDot"/><circle cx="0" cy="${patStep}" r="${dotRadius}" class="logicGridDot"/><circle cx="${patStep}" cy="${patStep}" r="${dotRadius}" class="logicGridDot"/></pattern>
+      <pattern id="logicGridMajor" width="${majorStep}" height="${majorStep}" patternUnits="userSpaceOnUse"><circle cx="0" cy="0" r="${majorRadius}" class="logicGridDot logicGridMajorDot"/><circle cx="${majorStep}" cy="0" r="${majorRadius}" class="logicGridDot logicGridMajorDot"/><circle cx="0" cy="${majorStep}" r="${majorRadius}" class="logicGridDot logicGridMajorDot"/><circle cx="${majorStep}" cy="${majorStep}" r="${majorRadius}" class="logicGridDot logicGridMajorDot"/></pattern>` : ""}
+      ${isLargeCircuit ? "" : `<filter id="logicShadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="2" stdDeviation="2" flood-opacity=".18"/></filter>`}
     `;
         svg.appendChild(defs);
-        const background = svgElement("rect", { x: -50000, y: -50000, width: 100000, height: 100000, fill: "url(#logicGridMajor)", class: "logicCanvasBackground" });
+        const background = svgElement("rect", {
+            x: -50000,
+            y: -50000,
+            width: 100000,
+            height: 100000,
+            ...(showGrid ? { fill: "url(#logicGridSmall)" } : {}),
+            class: showGrid ? "logicCanvasBackground" : "logicCanvasBackground logicGridBg",
+        });
         svg.appendChild(background);
+        if (showGrid) {
+            svg.appendChild(svgElement("rect", {
+                x: -50000,
+                y: -50000,
+                width: 100000,
+                height: 100000,
+                fill: "url(#logicGridMajor)",
+                class: "logicGridMajorLayer",
+                "pointer-events": "none",
+            }));
+            syncGridLod();
+        }
         const circuitNets = extractCircuitNets(project, currentCircuitId, evaluation);
         const activeHighlightNet = highlightedNetId ? circuitNets.find((n) => n.netId === highlightedNetId) : undefined;
         const highlightedWireIds = new Set(activeHighlightNet?.wireIds ?? []);
@@ -3077,81 +4251,16 @@ export function createLogicEditor(options) {
             };
             svg.appendChild(renderMultisimSheetFrameSvg(sheetFrameOpts));
         }
-        const connectedPinKeys = new Set();
-        const wireNetIds = computeWireNetIds(circuit);
-        const netColors = assignDistinctNetWireColors(circuit, wireNetIds, theme === "dark");
-        const routedWires = circuit.wires.filter((item) => item.mode !== "air");
-        const routedWireGeometry = [];
-        const routedWirePoints = new Map();
-        for (const wire of routedWires) {
-            connectedPinKeys.add(`${wire.from.componentId}:${wire.from.pinId}`);
-            connectedPinKeys.add(`${wire.to.componentId}:${wire.to.pinId}`);
-            const fromComponent = circuit.components.find((item) => item.id === wire.from.componentId);
-            const toComponent = circuit.components.find((item) => item.id === wire.to.componentId);
-            if (!fromComponent || !toComponent)
-                continue;
-            const from = getPinPosition(fromComponent, wire.from.pinId, project);
-            const to = getPinPosition(toComponent, wire.to.pinId, project);
-            const handles = Array.isArray(wire.bendPoints) && wire.bendPoints.length
-                ? wire.bendPoints.filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y))
-                : routeWireComponentEndpoints(fromComponent, wire.from.pinId, toComponent, wire.to.pinId);
-            const points = orthogonalRoutePoints(from, handles, to);
-            routedWirePoints.set(wire.id, points);
-            routedWireGeometry.push({
-                id: wire.id,
-                netId: wireNetIds.get(wire.id) ?? wire.id,
-                points,
-            });
-        }
-        const { crossingsByWire, junctions } = detectWireCrossingsAndJunctions(routedWireGeometry);
         const wireLayer = svgElement("g", { class: "logicWireLayer" });
-        for (const wire of circuit.wires.filter((item) => item.mode === "air"))
-            wireLayer.appendChild(renderWire(wire));
-        for (const wire of routedWires) {
-            const pts = routedWirePoints.get(wire.id);
-            const strokeColor = resolveRoutedWireStrokeColor(wire, wireNetIds, netColors);
-            const wg = renderWire(wire, crossingsByWire.get(wire.id) ?? [], pts, strokeColor);
-            if (highlightedWireIds.has(wire.id))
-                wg.classList.add("net-highlighted");
-            wireLayer.appendChild(wg);
-            if (wire.netName && wire.netName.trim() && pts && pts.length >= 2) {
-                wireLayer.appendChild(renderWireNetFlagSvg(wire, pts, highlightedWireIds.has(wire.id)));
-            }
-        }
-        for (const dot of junctions) {
-            const isHighlightedJunction = Boolean(activeHighlightNet && routedWireGeometry.some((rw) => rw.netId === dot.netId && highlightedWireIds.has(rw.id)));
-            const junctionNetColor = netColors.get(dot.netId);
-            const dotEl = svgElement("circle", {
-                cx: dot.x,
-                cy: dot.y,
-                r: 3.4,
-                class: `logicJunctionDot${isHighlightedJunction ? " net-highlighted" : ""}`,
-            });
-            if (!isHighlightedJunction && junctionNetColor) {
-                dotEl.setAttribute("style", `fill: ${junctionNetColor}`);
-            }
-            wireLayer.appendChild(dotEl);
-        }
-        if (pendingWire && wireCursor) {
-            const source = circuit.components.find((item) => item.id === pendingWire.componentId);
-            if (source) {
-                const previewPath = buildPendingWirePreviewPath(source, wireCursor);
-                const preview = svgElement("path", { d: previewPath, class: `logicWirePreview${pendingWireMode === "air" ? " air" : ""}` });
-                wirePreviewPath = preview;
-                wireLayer.appendChild(preview);
-            }
-        }
-        else {
-            wirePreviewPath = null;
-        }
+        let { connectedPinKeys, initialTouchPoints } = populateWireLayer(wireLayer, highlightedWireIds, Boolean(activeHighlightNet));
         svg.appendChild(wireLayer);
         const componentLayer = svgElement("g", { class: "logicComponentLayer" });
         for (const component of circuit.components) {
             componentLayer.appendChild(renderComponent(component, connectedPinKeys, highlightedPinKeys));
         }
         if (isComponentTool(tool) && wireCursor) {
-            const size = getComponentSize({ kind: tool }, project);
-            const previewComponent = createComponent(tool, snapToStandard10(wireCursor.x - size.width / 2), snapToStandard10(wireCursor.y - size.height / 2));
+            const previewPos = computePlacementPosition(tool, wireCursor, pendingPlacementRotation);
+            const previewComponent = createComponent(tool, previewPos.x, previewPos.y);
             previewComponent.id = "__placement_preview";
             previewComponent.rotation = pendingPlacementRotation;
             const libTitle = COMPONENT_LIBRARY.find((item) => item.kind === tool)?.title ?? previewComponent.label;
@@ -3165,6 +4274,7 @@ export function createLogicEditor(options) {
             previewNode.dataset.previewProps = pendingPlacementProps ? JSON.stringify(pendingPlacementProps) : "";
             previewNode.style.pointerEvents = "none";
             componentLayer.appendChild(previewNode);
+            initialTouchPoints = computeComponentTouchPoints([previewComponent], new Set(["__placement_preview"]));
         }
         svg.appendChild(componentLayer);
         if (circuit.notes && circuit.notes.length > 0) {
@@ -3173,6 +4283,11 @@ export function createLogicEditor(options) {
                 notesLayer.appendChild(renderTextNoteSvg(note));
             }
             svg.appendChild(notesLayer);
+        }
+        const touchLayer = svgElement("g", { class: "logicTouchIndicatorLayer", "pointer-events": "none" });
+        svg.appendChild(touchLayer);
+        if (initialTouchPoints.length > 0) {
+            syncTouchIndicatorDots(initialTouchPoints);
         }
         if (marqueeState) {
             const bounds = normalizedRect(marqueeState.start, marqueeState.current);
@@ -3225,18 +4340,17 @@ export function createLogicEditor(options) {
         hudZoomValue.textContent = `${Math.round((1400 / viewport.width) * 100)}%`;
     }
     function renderWire(wire, crossings = [], precomputedPoints, resolvedStrokeColor) {
-        const fromComponent = currentCircuit().components.find((item) => item.id === wire.from.componentId);
-        const toComponent = currentCircuit().components.find((item) => item.id === wire.to.componentId);
+        const circuit = currentCircuit();
         const isAir = wire.mode === "air";
         const selected = !isAir && selectedWireIds.has(wire.id);
         const group = svgElement("g", {
             class: `logicWireGroup${isAir ? " air" : ""}${selected ? " selected" : ""}`,
             "data-wire-id": wire.id,
         });
-        if (!fromComponent || !toComponent)
+        const from = resolveWireEndpointPosition(circuit, wire.from);
+        const to = resolveWireEndpointPosition(circuit, wire.to);
+        if (!from || !to)
             return group;
-        const from = getPinPosition(fromComponent, wire.from.pinId, project);
-        const to = getPinPosition(toComponent, wire.to.pinId, project);
         if (isAir) {
             if (!showAirwires || isAirwireSatisfied(wire))
                 group.setAttribute("display", "none");
@@ -3256,8 +4370,7 @@ export function createLogicEditor(options) {
         const conflict = wireHasConflict(wire);
         const hit = svgElement("path", { d: route.path, class: "logicWireHit", "data-wire-id": wire.id });
         const path = svgElement("path", { d: route.path, class: `logicWire${conflict ? " conflict" : ""}`, "data-wire-id": wire.id });
-        const customColor = normalizeWireColor(wire.color);
-        const stroke = conflict ? "#d74242" : (customColor ?? resolvedStrokeColor ?? null);
+        const stroke = conflict ? "#d74242" : (resolvedStrokeColor ?? normalizeWireColor(wire.color) ?? null);
         if (stroke)
             path.setAttribute("style", `stroke: ${stroke}`);
         group.append(hit, path);
@@ -3302,7 +4415,6 @@ export function createLogicEditor(options) {
             transform: `translate(${component.x} ${component.y}) rotate(${component.rotation ?? 0} ${size.width / 2} ${size.height / 2})`,
             "data-component-id": component.id,
         });
-        const selected = selectedIds.has(component.id);
         const hitbox = componentHitboxBounds(component, size);
         group.appendChild(svgElement("rect", {
             x: hitbox.x,
@@ -3317,8 +4429,17 @@ export function createLogicEditor(options) {
             class: "logicComponentHitbox",
             "data-component-id": component.id,
         }));
-        if (selected)
-            group.appendChild(svgElement("rect", { x: -3, y: -3, width: size.width + 6, height: size.height + 6, rx: 5, class: "logicSelectionBox" }));
+        if (selectedIds.has(component.id)) {
+            const selPad = 4 * symScale;
+            group.appendChild(svgElement("rect", {
+                x: hitbox.x - selPad,
+                y: hitbox.y - selPad,
+                width: hitbox.width + selPad * 2,
+                height: hitbox.height + selPad * 2,
+                class: "logicSelectionBox",
+                "pointer-events": "none",
+            }));
+        }
         const bodyGroup = symScale === 1
             ? group
             : svgElement("g", { class: "logicSymbolScaleWrap", transform: `scale(${symScale})` });
@@ -3342,6 +4463,7 @@ export function createLogicEditor(options) {
             group.appendChild(bodyGroup);
         const pins = getComponentPins(component, project);
         const passiveTwoPin = PASSIVE_TWO_PIN_KINDS.has(component.kind);
+        const isGateKind = ["AND", "OR", "NAND", "NOR", "XOR", "XNOR", "NOT", "BUFFER", "TRISTATE"].includes(component.kind);
         const pinScale = symScale < 1 ? Math.max(0.75, symScale) : 1;
         for (const pin of pins) {
             const local = getPinLocalPosition(component, pin.id, project);
@@ -3366,7 +4488,7 @@ export function createLogicEditor(options) {
             pinGroup.appendChild(svgElement("circle", {
                 cx: x,
                 cy: y,
-                r: Math.max(6.5, 9 * pinScale),
+                r: Math.max(4, 4.5 * pinScale),
                 fill: "transparent",
                 stroke: "none",
                 opacity: "0",
@@ -3375,6 +4497,16 @@ export function createLogicEditor(options) {
                 "data-pin": pin.id,
                 "data-component-id": component.id,
             }));
+            if (!analogPin && !isGateKind) {
+                pinGroup.appendChild(svgElement("line", {
+                    x1: x,
+                    y1: y,
+                    x2: x <= 2 ? 8 * symScale : size.width - 8 * symScale,
+                    y2: y,
+                    class: "logicPinLeg",
+                    "pointer-events": "none",
+                }));
+            }
             const isScopeTerminal = component.kind === "A_OSCILLOSCOPE_2CH";
             if (isScopeTerminal) {
                 const rightTerminal = x >= size.width - 2;
@@ -3389,13 +4521,11 @@ export function createLogicEditor(options) {
                     "pointer-events": "none",
                 }));
             }
-            const basePinR = activePin
-                ? (analogPin ? 4.5 : 6)
-                : (isScopeTerminal ? 4 : (analogPin ? (isConnected ? 2.6 : 3.2) : 4));
+            const showPinDot = activePin || hoverPin || isNetHighlighted;
             const circle = svgElement("circle", {
                 cx: x,
                 cy: y,
-                r: Number((basePinR * pinScale).toFixed(2)),
+                r: showPinDot ? Number((3.4 * pinScale).toFixed(2)) : 0,
                 class: `logicPin value-${value}${isConnected ? " connected" : " unconnected"}${isNetHighlighted ? " net-highlighted" : ""}${hoverPin ? (isValidWireTarget(component, pin.id) ? " wire-target" : " wire-target-invalid") : ""}`,
                 "data-pin": pin.id,
                 "data-component-id": component.id,
@@ -3606,52 +4736,25 @@ export function createLogicEditor(options) {
             return;
         }
         const symbolGroup = svgElement("g", { class: "logicAnalogSymbolGroup" });
+        const switchSpec = resolveStatefulAnalogSymbol(component.kind, component.props, component.state, simulationTimeSeconds);
         for (const d of definition.paths) {
+            if (switchSpec?.skipPaths.has(d))
+                continue;
             symbolGroup.appendChild(svgElement("path", { d, class: "logicAnalogSymbol" }));
         }
-        if (component.kind === "A_SWITCH" && component.state.closed === true) {
-            symbolGroup.appendChild(svgElement("path", { d: "M26 30 H54", class: "logicAnalogActivePath" }));
+        if (switchSpec?.prefixPath) {
+            symbolGroup.appendChild(svgElement("path", { d: switchSpec.prefixPath, class: "logicAnalogSymbol" }));
         }
-        if (component.kind === "A_PUSH_BUTTON" && component.state.pressed === true) {
-            symbolGroup.appendChild(svgElement("path", { d: "M22 37 H58", class: "logicAnalogActivePath" }));
-        }
-        if (component.kind === "A_RELAY") {
+        if (switchSpec) {
             symbolGroup.appendChild(svgElement("path", {
-                d: "M89 60 V30",
-                class: "logicAnalogActivePath",
-                "data-dyn": "analog-active",
-                opacity: component.state.energized === true ? "1" : "0",
-            }));
-        }
-        if (component.kind === "A_SPDT_SWITCH") {
-            const position = Number(component.state.position ?? 0) === 0;
-            symbolGroup.appendChild(svgElement("path", { d: position ? "M29 38 L70 22" : "M29 42 L70 58", class: "logicAnalogActivePath" }));
-        }
-        if (component.kind === "A_DPST_SWITCH" && component.state.closed === true) {
-            symbolGroup.appendChild(svgElement("path", { d: "M24 24 H88 M24 58 H88", class: "logicAnalogActivePath" }));
-        }
-        if (component.kind === "A_DPDT_SWITCH") {
-            const upper = Number(component.state.position ?? 0) === 0;
-            symbolGroup.appendChild(svgElement("path", { d: upper ? "M28 30 L112 14 M28 76 L112 60" : "M28 30 L112 46 M28 76 L112 92", class: "logicAnalogActivePath" }));
-        }
-        if (component.kind === "A_ROTARY_SWITCH_1P4T") {
-            const y = [16, 44, 72, 100][Math.max(0, Math.min(3, Number(component.state.position ?? 0)))];
-            symbolGroup.appendChild(svgElement("path", { d: `M34 58 L104 ${y}`, class: "logicAnalogActivePath" }));
-        }
-        if (component.kind === "A_RELAY_SPDT") {
-            const energized = component.state.energized === true;
-            symbolGroup.appendChild(svgElement("path", {
-                d: energized ? "M105 66 V104" : "M105 66 V28",
-                class: "logicAnalogActivePath",
+                d: switchSpec.bladePath,
+                class: `logicAnalogSymbol${switchSpec.brokenState ? " blown" : ""}`,
                 "data-dyn": "analog-active",
             }));
-        }
-        if (component.kind === "A_ANALOG_SWITCH") {
             symbolGroup.appendChild(svgElement("path", {
-                d: "M31 40 H69",
-                class: "logicAnalogActivePath",
-                "data-dyn": "analog-active",
-                opacity: component.state.closed === true ? "1" : "0",
+                d: switchSpec.linkagePath ?? "",
+                class: "logicAnalogSymbol logicAnalogLinkage",
+                "data-dyn": "analog-linkage",
             }));
         }
         if (component.kind === "A_RGB_LED") {
@@ -3670,17 +4773,46 @@ export function createLogicEditor(options) {
                 opacity: sum > 0.01 ? Math.min(0.75, 0.15 + sum / 4) : 0,
             }));
         }
+        if (component.kind === "A_DUAL_COLOR_LED") {
+            const red = Math.max(0, Math.min(1, Number(component.state.redBrightness ?? 0)));
+            const green = Math.max(0, Math.min(1, Number(component.state.greenBrightness ?? 0)));
+            const sum = red + green;
+            const rgb = `rgb(${Math.round(red * 255)},${Math.round(green * 255)},0)`;
+            group.appendChild(svgElement("circle", {
+                cx: 34,
+                cy: 30,
+                r: 20,
+                class: "logicAnalogRgbGlow",
+                "data-dyn": "analog-dual-glow",
+                style: `--logic-indicator-color:${rgb}`,
+                opacity: sum > 0.01 ? Math.min(0.75, 0.15 + sum / 3) : 0,
+            }));
+        }
+        if (component.kind === "A_OPTOCOUPLER") {
+            group.appendChild(svgElement("circle", {
+                cx: 26,
+                cy: 30,
+                r: 14,
+                class: "logicAnalogGlow",
+                "data-dyn": "analog-opto-glow",
+                opacity: component.state.active === true ? 0.45 : 0,
+            }));
+        }
         if (["A_LED", "A_IR_LED", "A_LASER_DIODE"].includes(component.kind)) {
             const brightness = Math.max(0, Math.min(1, Number(component.state.brightness ?? 0)));
             const glowClass = component.kind === "A_IR_LED" ? "logicAnalogIrGlow" : component.kind === "A_LASER_DIODE" ? "logicAnalogLaserGlow" : "logicAnalogGlow";
-            group.appendChild(svgElement("circle", {
+            const glowAttrs = {
                 cx: size.width / 2,
                 cy: size.height / 2,
-                r: component.kind === "A_LASER_DIODE" ? 28 : 24,
+                r: component.kind === "A_LASER_DIODE" ? 28 : component.kind === "A_LED" ? 18 : 24,
                 class: glowClass,
                 "data-dyn": "analog-glow",
                 opacity: brightness > 0.01 ? 0.15 + brightness * 0.55 : 0,
-            }));
+            };
+            if (component.kind === "A_LED") {
+                glowAttrs.style = `--logic-indicator-color:${normalizeIndicatorColor(component.props.color, "#ff3a2f")}`;
+            }
+            group.appendChild(svgElement("circle", glowAttrs));
         }
         if (component.kind === "A_LAMP") {
             const brightness = Math.max(0, Math.min(1, Number(component.state.brightness ?? 0)));
@@ -3694,20 +4826,25 @@ export function createLogicEditor(options) {
             }));
         }
         group.appendChild(symbolGroup);
-        // Momentary push button exposes an inner plunger area for instant press-and-hold,
-        // while its outer frame remains draggable like every other switch.
-        if (component.kind === "A_PUSH_BUTTON") {
-            group.appendChild(svgElement("rect", {
-                x: 22,
-                y: 12,
-                width: Math.max(18, size.width - 44),
-                height: Math.max(18, size.height - 24),
+        if (switchSpec?.actuatorBox) {
+            const box = switchSpec.actuatorBox;
+            const hitAttrs = {
+                x: box.x,
+                y: box.y,
+                width: box.width,
+                height: box.height,
                 rx: 4,
                 fill: "transparent",
                 style: "cursor:pointer",
-                "data-momentary-press": "1",
                 "data-component-id": component.id,
-            }));
+            };
+            if (box.mode === "momentary") {
+                hitAttrs["data-momentary-press"] = "1";
+            }
+            else {
+                hitAttrs["data-logic-toggle"] = "1";
+            }
+            group.appendChild(svgElement("rect", hitAttrs));
         }
         const caption = componentCaptionPosition(component, size);
         const label = applyUprightText(svgElement("text", { x: caption.x, y: caption.y, "text-anchor": caption.anchor, class: "logicComponentLabel" }), component, caption.x, caption.y);
@@ -3717,8 +4854,8 @@ export function createLogicEditor(options) {
         if (primary && isVariableAnalogComponent(component.kind)) {
             const tolerance = Number(component.props.tolerancePercent ?? component.props.tolerance ?? 20);
             const key = String(component.props.key ?? component.props.hotkey ?? "A").trim() || "A";
-            const textX = size.width + 14;
-            const value = applyUprightText(svgElement("text", { x: textX, y: 22, "text-anchor": "start", class: "logicAnalogMutableValue" }), component, textX, 22);
+            const textX = size.width + 5;
+            const value = applyUprightText(svgElement("text", { x: textX, y: 22, "text-anchor": "start", class: "logicAnalogMutableValue", "data-dyn": "analog-mutable-primary" }), component, textX, 22);
             value.textContent = primary;
             const tol = applyUprightText(svgElement("text", { x: textX, y: 42, "text-anchor": "start", class: "logicAnalogMutableValue logicAnalogMutableTolerance" }), component, textX, 42);
             tol.textContent = `${Number.isFinite(tolerance) ? tolerance : 20} %`;
@@ -3748,24 +4885,267 @@ export function createLogicEditor(options) {
     function isVariableAnalogComponent(kind) {
         return kind === "A_VARIABLE_CAPACITOR" || kind === "A_VARIABLE_INDUCTOR" || kind === "A_POTENTIOMETER";
     }
+    function getAnalogSymbolInkBounds(kind, fallbackSize) {
+        const cached = analogInkBoundsCache.get(kind);
+        if (cached)
+            return cached;
+        const def = getAnalogDefinition(kind);
+        if (!def) {
+            return { minX: 0, maxX: fallbackSize.width, minY: 0, maxY: fallbackSize.height };
+        }
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        const addPt = (x, y) => {
+            if (!Number.isFinite(x) || !Number.isFinite(y))
+                return;
+            if (x < minX)
+                minX = x;
+            if (x > maxX)
+                maxX = x;
+            if (y < minY)
+                minY = y;
+            if (y > maxY)
+                maxY = y;
+        };
+        for (const d of def.paths) {
+            const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)/g) ?? [];
+            let cx = 0;
+            let cy = 0;
+            let cmd = "";
+            for (let i = 0; i < tokens.length;) {
+                const t = tokens[i];
+                if (/^[a-zA-Z]$/.test(t)) {
+                    cmd = t;
+                    i += 1;
+                    if (cmd === "Z" || cmd === "z")
+                        continue;
+                }
+                if (cmd === "M" || cmd === "L" || cmd === "T") {
+                    cx = Number(tokens[i++]);
+                    cy = Number(tokens[i++]);
+                    addPt(cx, cy);
+                }
+                else if (cmd === "m" || cmd === "l" || cmd === "t") {
+                    cx += Number(tokens[i++]);
+                    cy += Number(tokens[i++]);
+                    addPt(cx, cy);
+                }
+                else if (cmd === "H") {
+                    cx = Number(tokens[i++]);
+                    addPt(cx, cy);
+                }
+                else if (cmd === "h") {
+                    cx += Number(tokens[i++]);
+                    addPt(cx, cy);
+                }
+                else if (cmd === "V") {
+                    cy = Number(tokens[i++]);
+                    addPt(cx, cy);
+                }
+                else if (cmd === "v") {
+                    cy += Number(tokens[i++]);
+                    addPt(cx, cy);
+                }
+                else if (cmd === "Q" || cmd === "S") {
+                    addPt(Number(tokens[i++]), Number(tokens[i++]));
+                    cx = Number(tokens[i++]);
+                    cy = Number(tokens[i++]);
+                    addPt(cx, cy);
+                }
+                else if (cmd === "C") {
+                    addPt(Number(tokens[i++]), Number(tokens[i++]));
+                    addPt(Number(tokens[i++]), Number(tokens[i++]));
+                    cx = Number(tokens[i++]);
+                    cy = Number(tokens[i++]);
+                    addPt(cx, cy);
+                }
+                else if (cmd === "A") {
+                    const rx = Math.abs(Number(tokens[i++]));
+                    const ry = Math.abs(Number(tokens[i++]));
+                    i += 2; // x-axis-rotation, large-arc-flag
+                    const sweep = Number(tokens[i++]);
+                    const nx = Number(tokens[i++]);
+                    const ny = Number(tokens[i++]);
+                    if (Math.abs(cx - nx) <= 1) {
+                        addPt(cx - rx, Math.min(cy, ny));
+                        addPt(cx + rx, Math.max(cy, ny));
+                    }
+                    else if (Math.abs(cy - ny) <= 1) {
+                        const goesUp = nx >= cx ? sweep === 1 : sweep === 0;
+                        addPt(Math.min(cx, nx), goesUp ? cy - ry : cy + ry);
+                    }
+                    else {
+                        addPt(Math.min(cx, nx) - rx * 0.5, Math.min(cy, ny) - ry * 0.5);
+                        addPt(Math.max(cx, nx) + rx * 0.5, Math.max(cy, ny) + ry * 0.5);
+                    }
+                    cx = nx;
+                    cy = ny;
+                    addPt(cx, cy);
+                }
+                else {
+                    i += 1;
+                }
+            }
+        }
+        if ([
+            "A_VOLTMETER",
+            "A_AMMETER",
+            "A_FREQUENCY_METER",
+            "A_OSCILLOSCOPE_2CH",
+            "A_MULTIMETER",
+            "A_FUNCTION_GEN",
+            "A_WATTMETER",
+            "A_BODE_PLOTTER",
+        ].includes(kind)) {
+            minY = Math.min(minY, 7);
+            maxY = Math.max(maxY, def.height - 7);
+        }
+        else if (kind === "A_ADUC_ADC_IN") {
+            minY = Math.min(minY, 5);
+            maxY = Math.max(maxY, def.height - 7);
+        }
+        else if (Number.isFinite(maxY)) {
+            maxY = Math.max(maxY, def.height / 2 + 6);
+        }
+        const computed = Number.isFinite(minX)
+            ? {
+                minX: clamp(minX, 0, def.width),
+                maxX: clamp(maxX, 0, def.width),
+                minY: clamp(minY, 0, def.height),
+                maxY: clamp(maxY, 0, def.height),
+            }
+            : { minX: 0, maxX: def.width, minY: 0, maxY: def.height };
+        analogInkBoundsCache.set(kind, computed);
+        return computed;
+    }
     // Horizontal symbols have their terminals on the left and right, so their
-    // captions belong above/below.  Vertical symbols (battery, sources, etc.)
-    // keep captions at the right where a vertical wire cannot cover the text.
+    // captions belong snug above/below the actual symbol ink. Vertical symbols
+    // (sources, BJTs, MOSFETs, GND) keep captions snug on the right of the ink.
     function componentCaptionPosition(component, size, value = false) {
-        const scaledSize = getComponentSize(component, project);
-        const hasSideTerminals = getComponentPins(component, project).some((pin) => {
-            const point = getPinLocalPosition(component, pin.id, project);
-            return point.x <= 2 || point.x >= scaledSize.width - 2;
-        });
-        if (hasSideTerminals)
-            return { x: size.width / 2, y: value ? size.height + 16 : -7, anchor: "middle" };
-        return { x: size.width + 14, y: value ? 22 : 2, anchor: "start" };
+        if (component.kind === "A_GND") {
+            return { x: 35, y: value ? 31 : 21, anchor: "start" };
+        }
+        const pins = getComponentPins(component, project);
+        const symScale = Math.max(0.25, getCircuitSymbolScale(project, currentCircuitId));
+        let hasTopPin = false;
+        let hasBottomPin = false;
+        let hasSidePin = false;
+        for (const pin of pins) {
+            const local = getPinLocalPosition(component, pin.id, project);
+            const bx = local.x / symScale;
+            const by = local.y / symScale;
+            if (by <= 2)
+                hasTopPin = true;
+            if (by >= size.height - 2)
+                hasBottomPin = true;
+            if (bx <= 2 || bx >= size.width - 2)
+                hasSidePin = true;
+        }
+        if (isAnalogKind(component.kind)) {
+            const ink = getAnalogSymbolInkBounds(component.kind, size);
+            if ((hasTopPin && hasBottomPin) || !hasSidePin) {
+                const rightX = Math.min(size.width + 5, ink.maxX + 5);
+                return {
+                    x: rightX,
+                    y: value ? size.height / 2 + 9 : size.height / 2 - 3,
+                    anchor: "start",
+                };
+            }
+            return {
+                x: size.width / 2,
+                y: value ? ink.maxY + 11 : ink.minY - 4,
+                anchor: "middle",
+            };
+        }
+        const isGate = ["AND", "OR", "NAND", "NOR", "XOR", "XNOR", "NOT", "BUFFER", "TRISTATE"].includes(component.kind);
+        if (hasSidePin) {
+            const topGapY = isGate ? 4 : 0;
+            return { x: size.width / 2, y: value ? size.height + 9 : topGapY, anchor: "middle" };
+        }
+        return { x: size.width + 5, y: value ? size.height / 2 + 9 : size.height / 2 - 3, anchor: "start" };
     }
     function componentHitboxBounds(component, size) {
-        if (isVariableAnalogComponent(component.kind)) {
-            return { x: 12, y: -8, width: Math.max(20, size.width - 24), height: size.height + 8 };
+        const baseSize = getComponentBaseSize(component, project);
+        const symScale = Math.max(0.25, getCircuitSymbolScale(project, currentCircuitId));
+        const scaleBox = (bx, by, bw, bh) => ({
+            x: bx * symScale,
+            y: by * symScale,
+            width: Math.max(8, bw * symScale),
+            height: Math.max(8, bh * symScale),
+        });
+        if (component.kind === "A_GND") {
+            return scaleBox(8, 12, 24, 16);
         }
-        return { x: 0, y: 0, width: size.width, height: size.height };
+        if (component.kind === "A_VOLTAGE_PROBE") {
+            return scaleBox(12, 2, Math.max(66, baseSize.width - 14), 36);
+        }
+        if (component.kind === "A_CURRENT_PROBE") {
+            return scaleBox(6, -28, 74, 48);
+        }
+        if (isVariableAnalogComponent(component.kind)) {
+            return scaleBox(11, 8, Math.max(22, baseSize.width - 22), Math.max(18, baseSize.height - 10));
+        }
+        if ([
+            "A_VOLTMETER",
+            "A_AMMETER",
+            "A_FREQUENCY_METER",
+            "A_OSCILLOSCOPE_2CH",
+            "A_MULTIMETER",
+            "A_FUNCTION_GEN",
+            "A_WATTMETER",
+            "A_BODE_PLOTTER",
+        ].includes(component.kind)) {
+            return scaleBox(8, 8, Math.max(20, baseSize.width - 16), Math.max(20, baseSize.height - 16));
+        }
+        if (component.kind === "A_ADUC_ADC_IN") {
+            return scaleBox(14, 6, Math.max(20, baseSize.width - 20), Math.max(20, baseSize.height - 14));
+        }
+        const pins = getComponentPins(component, project);
+        let leftPin = false;
+        let rightPin = false;
+        let topPin = false;
+        let bottomPin = false;
+        for (const pin of pins) {
+            const local = getPinLocalPosition(component, pin.id, project);
+            const px = local.x / symScale;
+            const py = local.y / symScale;
+            if (px <= 2)
+                leftPin = true;
+            if (px >= baseSize.width - 2)
+                rightPin = true;
+            if (py <= 2)
+                topPin = true;
+            if (py >= baseSize.height - 2)
+                bottomPin = true;
+        }
+        if (isAnalogKind(component.kind)) {
+            const ink = getAnalogSymbolInkBounds(component.kind, baseSize);
+            const leadInsetX = Math.min(10, baseSize.width * 0.18);
+            const leadInsetY = Math.min(10, baseSize.height * 0.18);
+            let x1 = leftPin ? Math.max(ink.minX, leadInsetX) : ink.minX;
+            let x2 = rightPin ? Math.min(ink.maxX, baseSize.width - leadInsetX) : ink.maxX;
+            let y1 = topPin ? Math.max(ink.minY, leadInsetY) : ink.minY;
+            let y2 = bottomPin ? Math.min(ink.maxY, baseSize.height - leadInsetY) : ink.maxY;
+            if (x2 - x1 < 16) {
+                const midX = (x1 + x2) / 2;
+                x1 = clamp(midX - 8, 0, baseSize.width);
+                x2 = clamp(midX + 8, 0, baseSize.width);
+            }
+            if (y2 - y1 < 16) {
+                const midY = (y1 + y2) / 2;
+                y1 = clamp(midY - 8, 0, baseSize.height);
+                y2 = clamp(midY + 8, 0, baseSize.height);
+            }
+            return scaleBox(x1, y1, x2 - x1, y2 - y1);
+        }
+        const isGate = ["AND", "OR", "NAND", "NOR", "XOR", "XNOR", "NOT", "BUFFER", "TRISTATE"].includes(component.kind);
+        if (isGate) {
+            return scaleBox(8, 8, Math.max(20, baseSize.width - 16), Math.max(20, baseSize.height - 16));
+        }
+        void size;
+        return scaleBox(8, 4, Math.max(20, baseSize.width - 16), Math.max(20, baseSize.height - 8));
     }
     function cleanEngineeringLabel(value) {
         return value
@@ -3780,6 +5160,8 @@ export function createLogicEditor(options) {
             .replace(/В/g, "V")
             .replace(/Рђ/g, "A")
             .replace(/А/g, "A")
+            .replace(/РЎРј/g, "S")
+            .replace(/См/g, "S")
             .replace(/О©/g, "Ω");
     }
     function variableParameterLabel(kind) {
@@ -3976,8 +5358,8 @@ export function createLogicEditor(options) {
         }
         const body = svgElement("rect", { x: 8, y: 8, width: size.width - 16, height: size.height - 16, rx: 7, class: "logicInstrumentBody" });
         group.appendChild(body);
-        group.appendChild(label);
         if (component.kind === "A_OSCILLOSCOPE_2CH") {
+            group.appendChild(label);
             const screen = svgElement("rect", { x: 16, y: 16, width: 100, height: 68, rx: 3, class: "logicScopeMiniScreen" });
             group.appendChild(screen);
             for (let index = 1; index < 5; index += 1)
@@ -4029,21 +5411,21 @@ export function createLogicEditor(options) {
         valueText.textContent = compactInstrumentValue(value, unit);
         const unitText = applyUprightText(svgElement("text", { x: cx, y: 48, "text-anchor": "middle", class: "logicInstrumentUnit", style: "font-size:10px" }), component, cx, 48);
         unitText.textContent = unit;
-        group.append(valueText, unitText);
+        group.append(valueText, unitText, label);
     }
     function renderLogicAnalyzerBody(group, component, size) {
         group.appendChild(svgElement("rect", {
-            x: 4,
+            x: 8,
             y: 4,
-            width: size.width - 8,
+            width: size.width - 16,
             height: size.height - 8,
             rx: 8,
             class: "logicInstrumentBody logicInstrumentXlaBody",
         }));
         group.appendChild(svgElement("rect", {
-            x: 32,
+            x: 34,
             y: 10,
-            width: size.width - 40,
+            width: size.width - 46,
             height: size.height - 20,
             rx: 4,
             class: "logicScopeMiniScreen",
@@ -4066,35 +5448,35 @@ export function createLogicEditor(options) {
             }));
             const traceY = active ? cy - 3 : cy + 3;
             group.appendChild(svgElement("path", {
-                d: `M52 ${(cy + 3).toFixed(1)} H70 V${traceY.toFixed(1)} H106`,
+                d: `M52 ${(cy + 3).toFixed(1)} H70 V${traceY.toFixed(1)} H104`,
                 fill: "none",
                 stroke: active ? XLA_LED_COLORS[ch] : "#2b4257",
                 "stroke-width": 1.3,
             }));
         }
         group.appendChild(svgElement("line", {
-            x1: 32,
+            x1: 34,
             y1: 172,
-            x2: size.width - 8,
+            x2: size.width - 12,
             y2: 172,
             class: "logicScopeMiniGrid",
         }));
         const title = applyUprightText(svgElement("text", {
-            x: 37,
+            x: 38,
             y: 185,
             "text-anchor": "start",
             class: "logicInstrumentHint",
             style: "fill:#94a3b8;font-size:7.5px",
-        }), component, 37, 185);
+        }), component, 38, 185);
         title.textContent = "XLA 8CH";
         const bus = applyUprightText(svgElement("text", {
-            x: size.width - 12,
+            x: size.width - 14,
             y: 186,
             "text-anchor": "end",
             class: "logicInstrumentDisplay",
             style: "font-size:10px",
             "data-dyn": "xla-bus",
-        }), component, size.width - 12, 186);
+        }), component, size.width - 14, 186);
         bus.textContent = formatXlaBusHex(component);
         const caption = componentCaptionPosition(component, size);
         const label = applyUprightText(svgElement("text", {
@@ -4190,17 +5572,17 @@ export function createLogicEditor(options) {
         group.appendChild(label);
     }
     function renderBlockBody(group, component, size) {
-        const body = svgElement("rect", { x: 4, y: 4, width: size.width - 8, height: size.height - 8, rx: 8, class: "logicBlockBody", filter: "url(#logicShadow)" });
+        const body = svgElement("rect", { x: 8, y: 4, width: size.width - 16, height: size.height - 8, rx: 8, class: "logicBlockBody", filter: "url(#logicShadow)" });
         group.appendChild(body);
         const value = displayComponentValue(component);
         if (component.kind === "DIP4") {
             const bits = Number(component.state.value ?? 0) & 0x0f;
             for (let bit = 0; bit < 4; bit += 1) {
-                const x = 14 + bit * 27;
+                const x = 14 + bit * 24;
                 const active = ((bits >>> bit) & 1) === 1;
                 const bitGroup = svgElement("g", { "data-dip-bit": bit, "data-component-id": component.id, class: "logicDipBit" });
                 bitGroup.appendChild(svgElement("rect", { x, y: 24, width: 20, height: 48, rx: 4, class: "logicDipWell", "data-dip-bit": bit, "data-component-id": component.id }));
-                bitGroup.appendChild(svgElement("rect", { x: x + 3, y: active ? 28 : 50, width: 14, height: 18, rx: 3, class: `logicDipToggle${active ? " active" : ""}`, "data-dip-bit": bit, "data-component-id": component.id }));
+                bitGroup.appendChild(svgElement("rect", { x: x + 3, y: active ? 28 : 50, width: 14, height: 18, rx: 3, class: `logicDipToggle${active ? " active" : ""}`, "data-dip-bit": bit, "data-dyn-dip-slider": bit, "data-component-id": component.id }));
                 const label = svgElement("text", { x: x + 10, y: 91, "text-anchor": "middle", class: "logicDipLabel", "data-dip-bit": bit, "data-component-id": component.id });
                 label.textContent = String(bit);
                 bitGroup.appendChild(label);
@@ -4213,13 +5595,14 @@ export function createLogicEditor(options) {
         }
         else if (component.kind === "SWITCH") {
             const active = component.state.value === 1;
-            group.appendChild(svgElement("rect", { x: 20, y: 21, width: size.width - 40, height: 18, rx: 9, class: `logicSwitchTrack${active ? " active" : ""}`, "data-component-id": component.id }));
-            group.appendChild(svgElement("circle", { cx: active ? size.width - 29 : 29, cy: 30, r: 10, class: "logicSwitchKnob", "data-component-id": component.id }));
+            group.appendChild(svgElement("rect", { x: 20, y: 21, width: size.width - 40, height: 18, rx: 9, class: `logicSwitchTrack${active ? " active" : ""}`, style: "cursor:pointer", "data-dyn": "dig-switch-track", "data-logic-toggle": "1", "data-component-id": component.id }));
+            group.appendChild(svgElement("circle", { cx: active ? size.width - 29 : 29, cy: 30, r: 10, class: "logicSwitchKnob", style: "cursor:pointer", "data-dyn": "dig-switch-knob", "data-logic-toggle": "1", "data-component-id": component.id }));
         }
         else if (component.kind === "BUTTON") {
             const active = component.state.value === 1;
-            group.appendChild(svgElement("rect", { x: 20, y: 21, width: size.width - 40, height: 18, rx: 9, class: `logicSwitchTrack${active ? " active" : ""}`, "data-momentary-press": "1", "data-component-id": component.id }));
-            group.appendChild(svgElement("circle", { cx: active ? size.width - 29 : 29, cy: 30, r: 10, class: "logicSwitchKnob", "data-momentary-press": "1", "data-component-id": component.id }));
+            group.appendChild(svgElement("rect", { x: 20, y: 21, width: size.width - 40, height: 18, rx: 9, class: `logicSwitchTrack${active ? " active" : ""}`, style: "cursor:pointer", "data-dyn": "dig-switch-track", "data-momentary-press": "1", "data-component-id": component.id }));
+            group.appendChild(svgElement("circle", { cx: active ? size.width - 29 : 29, cy: 30, r: 10, class: "logicSwitchKnob", style: "cursor:pointer", "data-dyn": "dig-switch-knob", "data-momentary-press": "1", "data-component-id": component.id }));
+            group.appendChild(svgElement("rect", { x: 12, y: 8, width: size.width - 24, height: size.height - 16, rx: 6, fill: "transparent", style: "cursor:pointer", "data-momentary-press": "1", "data-component-id": component.id }));
         }
         else if (component.kind === "PROBE" || component.kind === "PORT_OUT") {
             const text = applyUprightText(svgElement("text", { x: size.width / 2, y: size.height / 2 + 9, "text-anchor": "middle", class: `logicProbeValue value-${value}`, "data-dyn": "probe" }), component, size.width / 2, size.height / 2 + 9);
@@ -4316,7 +5699,8 @@ export function createLogicEditor(options) {
             return;
         }
         if (component.kind === "CLOCK") {
-            group.appendChild(svgElement("path", { d: `M ${centerX - 31} ${centerY + 10} H ${centerX - 18} V ${centerY - 10} H ${centerX} V ${centerY + 10} H ${centerX + 18} V ${centerY - 10} H ${centerX + 31}`, class: "logicClockWave" }));
+            const high = component.state.value === 1;
+            group.appendChild(svgElement("path", { d: `M ${centerX - 31} ${centerY + 10} H ${centerX - 18} V ${centerY - 10} H ${centerX} V ${centerY + 10} H ${centerX + 18} V ${centerY - 10} H ${centerX + 31}`, class: `logicClockWave${high ? " high" : ""}`, "data-dyn": "clock-wave" }));
             return;
         }
         if (component.kind === "CUSTOM") {
@@ -4363,17 +5747,17 @@ export function createLogicEditor(options) {
         return result;
     }
     function renderSevenSegment(group, component, size) {
-        group.appendChild(svgElement("rect", { x: 4, y: 4, width: size.width - 8, height: size.height - 8, rx: 10, class: "logicSevenBody", filter: "url(#logicShadow)" }));
+        group.appendChild(svgElement("rect", { x: 8, y: 4, width: size.width - 16, height: size.height - 8, rx: 10, class: "logicSevenBody", filter: "url(#logicShadow)" }));
         const color = normalizeIndicatorColor(component.props.color, "#ff3434");
         const activeMap = sevenSegActiveMap(component);
         const segments = {
-            a: "M35 24 H83 L75 32 H43 Z",
-            b: "M88 29 L96 37 V73 L88 80 L80 72 V39 Z",
-            c: "M88 88 L96 95 V131 L88 139 L80 130 V97 Z",
-            d: "M35 144 H83 L75 152 H43 Z",
-            e: "M22 88 L30 97 V130 L22 139 L14 131 V95 Z",
-            f: "M22 29 L30 39 V72 L22 80 L14 73 V37 Z",
-            g: "M35 82 H83 L75 90 H43 Z",
+            a: "M 37 15 H 81 L 88 22 L 81 29 H 37 L 30 22 Z",
+            b: "M 84 32 V 74 L 91 81 L 98 74 V 32 L 91 25 Z",
+            c: "M 84 94 V 136 L 91 143 L 98 136 V 94 L 91 87 Z",
+            d: "M 37 139 H 81 L 88 146 L 81 153 H 37 L 30 146 Z",
+            e: "M 20 94 V 136 L 27 143 L 34 136 V 94 L 27 87 Z",
+            f: "M 20 32 V 74 L 27 81 L 34 74 V 32 L 27 25 Z",
+            g: "M 37 77 H 81 L 88 84 L 81 91 H 37 L 30 84 Z",
         };
         for (const [name, d] of Object.entries(segments)) {
             group.appendChild(svgElement("path", { d, class: `logicSegment${activeMap[name] ? " active" : ""}`, "data-dyn-seg": name, style: `--logic-indicator-color:${color}` }));
@@ -4384,7 +5768,7 @@ export function createLogicEditor(options) {
         group.appendChild(label);
     }
     function renderHexDisplay(group, component, size) {
-        group.appendChild(svgElement("rect", { x: 4, y: 4, width: size.width - 8, height: size.height - 8, rx: 10, class: "logicHexBody", filter: "url(#logicShadow)" }));
+        group.appendChild(svgElement("rect", { x: 8, y: 4, width: size.width - 16, height: size.height - 8, rx: 10, class: "logicHexBody", filter: "url(#logicShadow)" }));
         const bits = [0, 1, 2, 3].map((index) => evaluation.pinValues.get(`${component.id}:b${index}`) ?? "Z");
         const valid = bits.every((value) => value === 0 || value === 1);
         const value = valid ? bits.reduce((sum, bit, index) => sum | (Number(bit) << index), 0) : null;
@@ -4398,7 +5782,7 @@ export function createLogicEditor(options) {
         group.appendChild(label);
     }
     function renderLedBar10(group, component, size) {
-        group.appendChild(svgElement("rect", { x: 4, y: 4, width: size.width - 8, height: size.height - 8, rx: 8, class: "logicLedBarBody", filter: "url(#logicShadow)" }));
+        group.appendChild(svgElement("rect", { x: 8, y: 4, width: size.width - 16, height: size.height - 8, rx: 8, class: "logicLedBarBody", filter: "url(#logicShadow)" }));
         const activeLow = component.props.activeLow === true;
         const model = String(component.props.model ?? "GREEN");
         const baseColor = normalizeIndicatorColor(component.props.color, "#32d35a");
@@ -4419,7 +5803,7 @@ export function createLogicEditor(options) {
         group.appendChild(label);
     }
     function renderDigitalRgbLed(group, component, size) {
-        group.appendChild(svgElement("rect", { x: 4, y: 4, width: size.width - 8, height: size.height - 8, rx: 8, class: "logicBlockBody", filter: "url(#logicShadow)" }));
+        group.appendChild(svgElement("rect", { x: 8, y: 4, width: size.width - 16, height: size.height - 8, rx: 8, class: "logicBlockBody", filter: "url(#logicShadow)" }));
         const channels = ["r", "g", "b"].map((pin) => (evaluation.pinValues.get(`${component.id}:${pin}`) ?? "Z") === 1 ? 1 : 0);
         const color = channels.some(Boolean) ? `rgb(${channels[0] * 255},${channels[1] * 255},${channels[2] * 255})` : "#646d77";
         group.appendChild(svgElement("circle", { cx: size.width / 2, cy: size.height / 2, r: 24, class: `logicRgbLed${channels.some(Boolean) ? " active" : ""}`, "data-dyn": "rgb-digital", style: `--logic-indicator-color:${color}` }));
@@ -4716,8 +6100,9 @@ export function createLogicEditor(options) {
         slider.addEventListener("change", () => {
             dragSnapshotted = false;
             persistProject();
-            if (component.kind === "A_VDC")
-                renderCanvas();
+            if (component.kind === "A_VDC" || component.kind === "A_POTENTIOMETER") {
+                refreshComponentsInPlace([component], false);
+            }
         });
         quickSliderBar.append(titleEl, slider, readout);
         quickSliderBar.classList.remove("hidden");
@@ -4769,7 +6154,7 @@ export function createLogicEditor(options) {
         hudProbe.classList.add("hidden");
     }
     function renderProperties() {
-        renderInspector();
+        perfMeasure("renderProperties (інспектор)", renderInspector);
     }
     function renderInspector() {
         const component = selectedId ? currentCircuit().components.find((item) => item.id === selectedId) : null;
@@ -4796,8 +6181,9 @@ export function createLogicEditor(options) {
             sec.append(propertyColor(tr("Колір", "Color"), normalizeWireColor(wire.color) ?? (normalizeWireColor(curStroke) ?? "#1f2832"), (value) => {
                 snapshot();
                 applyNetWireColor(wire, value);
+                netColorCache = null;
                 persistProject();
-                renderCanvas();
+                updateCanvasDynamicDom();
             }));
             const fromComp = currentCircuit().components.find((c) => c.id === wire.from.componentId);
             const toComp = currentCircuit().components.find((c) => c.id === wire.to.componentId);
@@ -4836,7 +6222,7 @@ export function createLogicEditor(options) {
             snapshot();
             component.label = value.trim() || component.kind;
             persistProject();
-            renderAll();
+            refreshComponentsInPlace([component], false);
         }));
         const indicatorVariants = componentBrowserVariants(component.kind);
         if (indicatorVariants.length) {
@@ -4848,7 +6234,7 @@ export function createLogicEditor(options) {
                 snapshot();
                 Object.assign(component.props, variant.props);
                 persistProject();
-                renderAll();
+                refreshComponentsInPlace([component], false);
             }));
         }
         generalSection.append(propertyReadOnly(tr("Поворот", "Rotation"), `${component.rotation ?? 0}°`));
@@ -4906,8 +6292,9 @@ export function createLogicEditor(options) {
             range.addEventListener("change", () => {
                 sliderSnapshotted = false;
                 persistProject();
-                if (component.kind === "A_VDC")
-                    renderCanvas();
+                if (component.kind === "A_VDC" || component.kind === "A_POTENTIOMETER") {
+                    refreshComponentsInPlace([component], false);
+                }
             });
             row.append(range, valTag);
             field.append(lbl, row);
@@ -4926,7 +6313,7 @@ export function createLogicEditor(options) {
                 snapshot();
                 component.props.channel = idx;
                 persistProject();
-                renderAll();
+                refreshComponentsInPlace([component], false);
             }));
             const vrefLabels = ["auto (ADCCON1.6)", "2.5V", "5.0V"];
             const vrefValues = ["auto", "2.5V", "5.0V"];
@@ -4937,13 +6324,13 @@ export function createLogicEditor(options) {
                 snapshot();
                 component.props.vrefMode = vrefValues[idx];
                 persistProject();
-                renderAll();
+                refreshComponentsInPlace([component], false);
             }));
             const rField = createEngineeringField("Вхідний опір", Number(component.props.inputResistance ?? 10000000), { min: 1000, max: 1e12, unit: "Ω", allowNegative: false, allowZero: false }, [100000, 1000000, 10000000], (next) => {
                 snapshot();
                 component.props.inputResistance = next;
                 persistProject();
-                renderAll();
+                refreshComponentsInPlace([component], false);
             });
             paramsSection.appendChild(rField.wrap);
         }
@@ -4960,7 +6347,7 @@ export function createLogicEditor(options) {
                     Object.assign(component.props, model.parameters, { model: model.id });
                     resetAnalogHistory(component);
                     persistProject();
-                    renderAll();
+                    refreshComponentsInPlace([component], false);
                 }));
             }
             for (const control of definition.controls ?? []) {
@@ -4971,7 +6358,7 @@ export function createLogicEditor(options) {
                     component.props[control.key] = next;
                     resetAnalogHistory(component);
                     persistProject();
-                    renderAll();
+                    refreshComponentsInPlace([component], false);
                 });
                 eng.input.dataset.engKey = control.key;
                 eng.input.dataset.engUnit = control.unit ?? "";
@@ -5002,7 +6389,7 @@ export function createLogicEditor(options) {
                     snapshot();
                     component.state.blown = false;
                     persistProject();
-                    renderAll();
+                    refreshComponentsInPlace([component], false);
                 });
                 paramsSection.appendChild(resetFuse);
             }
@@ -5014,12 +6401,12 @@ export function createLogicEditor(options) {
                     snapshot();
                     component.props.terminalLayout = values[Math.max(0, labels.indexOf(label))];
                     persistProject();
-                    renderAll();
+                    refreshComponentsInPlace([component], true);
                 }));
             }
             if (component.kind === "A_OSCILLOSCOPE_2CH") {
-                paramsSection.append(propertySelect("Режим", String(component.props.mode ?? "YT"), ["YT", "XY"], (value) => { snapshot(); component.props.mode = value; persistProject(); renderAll(); }));
-                paramsSection.append(propertySelect("Тригер", String(component.props.triggerSource ?? "A"), ["A", "B", "EXT"], (value) => { snapshot(); component.props.triggerSource = value; persistProject(); renderAll(); }));
+                paramsSection.append(propertySelect("Режим", String(component.props.mode ?? "YT"), ["YT", "XY"], (value) => { snapshot(); component.props.mode = value; persistProject(); refreshComponentsInPlace([component], false); }));
+                paramsSection.append(propertySelect("Тригер", String(component.props.triggerSource ?? "A"), ["A", "B", "EXT"], (value) => { snapshot(); component.props.triggerSource = value; persistProject(); refreshComponentsInPlace([component], false); }));
                 const openScope = textButton("Відкрити осцилограф", "logicPrimaryButton");
                 openScope.addEventListener("click", () => openFullOscilloscopeDialog(component));
                 paramsSection.appendChild(openScope);
@@ -5041,7 +6428,7 @@ export function createLogicEditor(options) {
                 component.props.inputCount = Math.round(value);
                 removeInvalidWires(component);
                 persistProject();
-                renderAll();
+                refreshComponentsInPlace([component], true);
             }));
         }
         if (component.kind === "CLOCK") {
@@ -5049,7 +6436,7 @@ export function createLogicEditor(options) {
                 snapshot();
                 component.props.frequencyHz = value;
                 persistProject();
-                renderAll();
+                refreshComponentsInPlace([component], false);
             }, 0.1));
         }
         if (component.kind === "DIP4") {
@@ -5057,7 +6444,7 @@ export function createLogicEditor(options) {
                 snapshot();
                 component.state.value = Math.round(value) & 0x0f;
                 persistProject();
-                renderAll();
+                applyLiveActuationUpdate();
             }));
         }
         if (component.kind === "ADUC_IN" || component.kind === "ADUC_OUT") {
@@ -5065,7 +6452,7 @@ export function createLogicEditor(options) {
                 snapshot();
                 component.props.pin = value;
                 persistProject();
-                renderAll();
+                refreshComponentsInPlace([component], false);
             }));
         }
         if (EDITABLE_BUILTIN_KINDS.has(component.kind)) {
@@ -5140,6 +6527,9 @@ export function createLogicEditor(options) {
         }
     }
     function evaluateCircuitMixed(circuitId, isRoot, forceStep = false) {
+        return perfMeasure("evaluateCircuitMixed (симуляція)", () => evaluateCircuitMixedImpl(circuitId, isRoot, forceStep));
+    }
+    function evaluateCircuitMixedImpl(circuitId, isRoot, forceStep = false) {
         const circuit = project.circuits[circuitId];
         const hasA2D = hasAnalogToDigitalWire(circuit);
         const shouldStep = running || forceStep;
@@ -5191,7 +6581,12 @@ export function createLogicEditor(options) {
         return "Z";
     }
     function isInteractiveDragActive() {
-        return Boolean(dragState || wireDragState || bendDragState || marqueeState || panState);
+        return Boolean(dragState ||
+            wireDragState ||
+            bendDragState ||
+            marqueeState ||
+            panState ||
+            performance.now() < wheelZoomActiveUntil);
     }
     function advanceClocks(now) {
         let clocksChanged = false;
@@ -5216,64 +6611,256 @@ export function createLogicEditor(options) {
         }
         return clocksChanged;
     }
-    function updateCanvasDynamicDom() {
-        const circuit = currentCircuit();
-        const byId = new Map(circuit.components.map((item) => [item.id, item]));
-        // Update digital pin level classes in-place
-        svg.querySelectorAll(".logicPinGroup:not(.analog) .logicPin").forEach((circle) => {
-            const compId = circle.dataset.componentId;
-            const pinId = circle.dataset.pin;
-            if (!compId || !pinId)
-                return;
-            const val = evaluation.pinValues.get(`${compId}:${pinId}`) ?? "Z";
-            circle.classList.remove("value-0", "value-1", "value-X", "value-Z");
-            circle.classList.add(`value-${val}`);
-        });
-        // Update routed wire conflict states in-place while preserving distinct net colors
-        const wiresById = new Map(circuit.wires.map((wire) => [wire.id, wire]));
-        const dynWireNetIds = computeWireNetIds(circuit);
-        const dynNetColors = assignDistinctNetWireColors(circuit, dynWireNetIds, theme === "dark");
-        svg.querySelectorAll(".logicWireGroup:not(.air)").forEach((group) => {
-            const wireId = group.dataset.wireId;
-            if (!wireId)
-                return;
-            const wire = wiresById.get(wireId);
-            if (!wire)
-                return;
-            const visible = group.querySelector(".logicWire");
-            if (!visible)
-                return;
-            const conflict = wireHasConflict(wire);
-            visible.classList.toggle("conflict", conflict);
-            const stroke = resolveRoutedWireStrokeColor(wire, dynWireNetIds, dynNetColors);
-            if (stroke)
-                visible.style.stroke = stroke;
-            else
-                visible.style.removeProperty("stroke");
-        });
-        // Update dynamic component indicators, meters, scopes, glows, and ADuC ADC readouts in-place
+    function dynQ(group, selector) {
+        let cache = dynQueryCache.get(group);
+        if (!cache) {
+            cache = new Map();
+            dynQueryCache.set(group, cache);
+        }
+        if (cache.has(selector)) {
+            const hit = cache.get(selector) ?? null;
+            if (!hit || hit.isConnected)
+                return hit;
+        }
+        const found = group.querySelector(selector);
+        cache.set(selector, found);
+        return found;
+    }
+    function setDynText(el, text) {
+        if (el.textContent !== text)
+            el.textContent = text;
+    }
+    function setDynAttr(el, name, value) {
+        if (el.getAttribute(name) !== value)
+            el.setAttribute(name, value);
+    }
+    function setValueClass(el, val) {
+        const cls = `value-${val}`;
+        if (el.classList.contains(cls))
+            return;
+        el.classList.remove("value-0", "value-1", "value-X", "value-Z");
+        el.classList.add(cls);
+    }
+    function getCachedNetColors(circuit) {
+        const dark = theme === "dark";
+        if (!netColorCache ||
+            netColorCache.wires !== circuit.wires ||
+            netColorCache.len !== circuit.wires.length ||
+            netColorCache.version !== wireStructureVersion ||
+            netColorCache.dark !== dark) {
+            const netIds = computeWireNetIds(circuit);
+            netColorCache = {
+                wires: circuit.wires,
+                len: circuit.wires.length,
+                version: wireStructureVersion,
+                dark,
+                netIds,
+                colors: assignDistinctNetWireColors(circuit, netIds, dark),
+            };
+        }
+        return netColorCache;
+    }
+    function componentHasDynamicDom(comp) {
+        if (DYNAMIC_COMPONENT_KINDS.has(comp.kind))
+            return true;
+        if (!isAnalogKind(comp.kind))
+            return false;
+        if (isVariableAnalogComponent(comp.kind))
+            return true;
+        return resolveStatefulAnalogSymbol(comp.kind, comp.props, comp.state, 0) !== null;
+    }
+    function getSvgDomCache() {
+        if (svgDomCache && svgDomCache.version === wireStructureVersion) {
+            return svgDomCache;
+        }
+        const compGroupsById = new Map();
+        const dynComponents = [];
         svg.querySelectorAll(".logicComponent").forEach((group) => {
             const compId = group.dataset.componentId;
             if (!compId || compId === "__placement_preview")
                 return;
-            const component = byId.get(compId);
-            if (!component)
+            compGroupsById.set(compId, group);
+            const comp = findComponentFast(compId);
+            if (comp && componentHasDynamicDom(comp)) {
+                dynComponents.push({ compId, group });
+            }
+        });
+        const wireGroupsById = new Map();
+        const routedWires = [];
+        svg.querySelectorAll(".logicWireGroup").forEach((group) => {
+            const wireId = group.dataset.wireId;
+            if (!wireId)
                 return;
+            wireGroupsById.set(wireId, group);
+            if (!group.classList.contains("air")) {
+                const visible = dynQ(group, ".logicWire");
+                if (visible)
+                    routedWires.push({ wireId, visible });
+            }
+        });
+        const digitalPins = Array.from(svg.querySelectorAll(".logicPinGroup:not(.analog) .logicPin"));
+        const junctionDots = Array.from(svg.querySelectorAll(".logicJunctionDot"));
+        const nodeVoltageTags = Array.from(svg.querySelectorAll(".logicNodeVoltageTag"));
+        svgDomCache = {
+            version: wireStructureVersion,
+            compGroupsById,
+            wireGroupsById,
+            digitalPins,
+            routedWires,
+            junctionDots,
+            dynComponents,
+            nodeVoltageTags,
+        };
+        return svgDomCache;
+    }
+    function syncSelectionDom() {
+        const dom = getSvgDomCache();
+        const circuit = currentCircuit();
+        const symScale = getCircuitSymbolScale(project, currentCircuitId);
+        for (const [compId, group] of dom.compGroupsById) {
+            const isSel = selectedIds.has(compId);
+            if (group.classList.contains("selected") !== isSel) {
+                group.classList.toggle("selected", isSel);
+            }
+            const existingBox = group.querySelector(":scope > .logicSelectionBox");
+            if (isSel && !existingBox) {
+                const comp = findComponentFast(compId);
+                if (comp) {
+                    const size = getComponentSize(comp, project);
+                    const hitbox = componentHitboxBounds(comp, size);
+                    const selPad = 4 * symScale;
+                    const box = svgElement("rect", {
+                        x: hitbox.x - selPad,
+                        y: hitbox.y - selPad,
+                        width: hitbox.width + selPad * 2,
+                        height: hitbox.height + selPad * 2,
+                        class: "logicSelectionBox",
+                        "pointer-events": "none",
+                    });
+                    const hbEl = group.querySelector(":scope > .logicComponentHitbox");
+                    if (hbEl && hbEl.nextSibling)
+                        group.insertBefore(box, hbEl.nextSibling);
+                    else
+                        group.appendChild(box);
+                }
+            }
+            else if (!isSel && existingBox) {
+                existingBox.remove();
+            }
+        }
+        const wiresById = new Map(circuit.wires.map((w) => [w.id, w]));
+        for (const [wireId, group] of dom.wireGroupsById) {
+            if (group.classList.contains("air"))
+                continue;
+            const isSel = selectedWireIds.has(wireId);
+            if (group.classList.contains("selected") !== isSel) {
+                group.classList.toggle("selected", isSel);
+            }
+            const handles = group.querySelectorAll(".logicWireBendHandle");
+            if (isSel && handles.length === 0) {
+                const wire = wiresById.get(wireId);
+                if (wire) {
+                    const from = resolveWireEndpointPosition(circuit, wire.from);
+                    const to = resolveWireEndpointPosition(circuit, wire.to);
+                    if (from && to) {
+                        const route = wireRoute(wire, from, to);
+                        route.handles.forEach((point, index) => {
+                            group.appendChild(svgElement("rect", {
+                                x: point.x - 2.5,
+                                y: point.y - 2.5,
+                                width: 5,
+                                height: 5,
+                                rx: 0.75,
+                                class: "logicWireBendHandle",
+                                "data-wire-id": wire.id,
+                                "data-wire-bend-index": index,
+                            }));
+                        });
+                    }
+                }
+            }
+            else if (!isSel && handles.length > 0) {
+                handles.forEach((h) => h.remove());
+            }
+        }
+        svg.querySelectorAll(".msCanvasTextNote[data-note-id]").forEach((g) => {
+            g.classList.toggle("selected", g.dataset.noteId === selectedNoteId);
+        });
+        libraryPanel.querySelectorAll(".logicInUseItem[data-comp-id]").forEach((btn) => {
+            btn.classList.toggle("active", selectedIds.has(btn.dataset.compId ?? ""));
+        });
+        updateToolbarState();
+        updateInUseSelect();
+        spreadsheetDock.updateLive();
+    }
+    function updateCanvasDynamicDom() {
+        perfMeasure("updateCanvasDynamicDom", updateCanvasDynamicDomImpl);
+    }
+    function updateCanvasDynamicDomImpl() {
+        const circuit = currentCircuit();
+        const dom = getSvgDomCache();
+        // Update digital pin level classes in-place
+        for (const circle of dom.digitalPins) {
+            const compId = circle.dataset.componentId;
+            const pinId = circle.dataset.pin;
+            if (!compId || !pinId)
+                continue;
+            const val = evaluation.pinValues.get(`${compId}:${pinId}`) ?? "Z";
+            setValueClass(circle, val);
+        }
+        // Update routed wire conflict states in-place while preserving distinct net colors
+        const wiresById = new Map(circuit.wires.map((wire) => [wire.id, wire]));
+        const { netIds: dynWireNetIds, colors: dynNetColors } = getCachedNetColors(circuit);
+        for (const { wireId, visible } of dom.routedWires) {
+            const wire = wiresById.get(wireId);
+            if (!wire)
+                continue;
+            const conflict = wireHasConflict(wire);
+            if (visible.classList.contains("conflict") !== conflict)
+                visible.classList.toggle("conflict", conflict);
+            const netId = dynWireNetIds.get(wire.id) ?? wire.id;
+            const stroke = conflict
+                ? "#d74242"
+                : (dynNetColors.get(netId) ?? dynNetColors.get(wire.id) ?? normalizeWireColor(wire.color) ?? "");
+            if (visible.dataset.dynStroke !== stroke) {
+                visible.dataset.dynStroke = stroke;
+                if (stroke)
+                    visible.style.stroke = stroke;
+                else
+                    visible.style.removeProperty("stroke");
+            }
+        }
+        for (const dot of dom.junctionDots) {
+            if (dot.classList.contains("net-highlighted"))
+                continue;
+            const netId = dot.dataset.netId ?? "";
+            const fill = netId ? (dynNetColors.get(netId) ?? "") : "";
+            if (dot.dataset.dynFill !== fill) {
+                dot.dataset.dynFill = fill;
+                if (fill)
+                    dot.style.fill = fill;
+                else
+                    dot.style.removeProperty("fill");
+            }
+        }
+        // Update dynamic component indicators, meters, scopes, glows, and ADuC ADC readouts in-place
+        for (const { compId, group } of dom.dynComponents) {
+            const component = findComponentFast(compId);
+            if (!component)
+                continue;
             if (component.kind === "LED") {
-                const led = group.querySelector('[data-dyn="led"]');
+                const led = dynQ(group, '[data-dyn="led"]');
                 if (led) {
                     const val = displayComponentValue(component);
-                    led.classList.remove("value-0", "value-1", "value-X", "value-Z");
-                    led.classList.add(`value-${val}`);
+                    setValueClass(led, val);
                 }
             }
             else if (component.kind === "PROBE" || component.kind === "PORT_OUT") {
-                const probe = group.querySelector('[data-dyn="probe"]');
+                const probe = dynQ(group, '[data-dyn="probe"]');
                 if (probe) {
                     const val = displayComponentValue(component);
-                    probe.textContent = logicValueLabel(val);
-                    probe.classList.remove("value-0", "value-1", "value-X", "value-Z");
-                    probe.classList.add(`value-${val}`);
+                    setDynText(probe, logicValueLabel(val));
+                    setValueClass(probe, val);
                 }
             }
             else if (component.kind === "SEVEN_SEG" || component.kind === "DECODED_7SEG") {
@@ -5285,15 +6872,15 @@ export function createLogicEditor(options) {
                 });
             }
             else if (component.kind === "HEX_DISPLAY") {
-                const hexEl = group.querySelector('[data-dyn="hex"]');
+                const hexEl = dynQ(group, '[data-dyn="hex"]');
                 if (hexEl) {
                     const bits = [0, 1, 2, 3].map((index) => evaluation.pinValues.get(`${component.id}:b${index}`) ?? "Z");
                     const valid = bits.every((value) => value === 0 || value === 1);
                     const value = valid ? bits.reduce((sum, bit, index) => sum | (Number(bit) << index), 0) : null;
                     const color = normalizeIndicatorColor(component.props.color, "#ff3434");
-                    hexEl.textContent = value == null ? "?" : value.toString(16).toUpperCase();
+                    setDynText(hexEl, value == null ? "?" : value.toString(16).toUpperCase());
                     hexEl.classList.toggle("invalid", !valid);
-                    hexEl.setAttribute("style", `fill:${valid ? color : "#aab2bc"};filter:drop-shadow(0 0 5px ${color})`);
+                    setDynAttr(hexEl, "style", `fill:${valid ? color : "#aab2bc"};filter:drop-shadow(0 0 5px ${color})`);
                 }
             }
             else if (component.kind === "LED_BAR10") {
@@ -5305,14 +6892,40 @@ export function createLogicEditor(options) {
                 });
             }
             else if (component.kind === "RGB_LED_DIGITAL") {
-                const rgbEl = group.querySelector('[data-dyn="rgb-digital"]');
+                const rgbEl = dynQ(group, '[data-dyn="rgb-digital"]');
                 if (rgbEl) {
                     const channels = ["r", "g", "b"].map((pin) => (evaluation.pinValues.get(`${component.id}:${pin}`) ?? "Z") === 1 ? 1 : 0);
                     const on = channels.some(Boolean);
                     const color = on ? `rgb(${channels[0] * 255},${channels[1] * 255},${channels[2] * 255})` : "#646d77";
                     rgbEl.classList.toggle("active", on);
-                    rgbEl.setAttribute("style", `--logic-indicator-color:${color}`);
+                    setDynAttr(rgbEl, "style", `--logic-indicator-color:${color}`);
                 }
+            }
+            else if (component.kind === "SWITCH" || component.kind === "BUTTON") {
+                const active = component.state.value === 1;
+                const size = getComponentBaseSize(component, project);
+                const track = dynQ(group, '[data-dyn="dig-switch-track"]');
+                if (track)
+                    track.classList.toggle("active", active);
+                const knob = dynQ(group, '[data-dyn="dig-switch-knob"]');
+                if (knob)
+                    setDynAttr(knob, "cx", active ? String(size.width - 29) : "29");
+            }
+            else if (component.kind === "DIP4") {
+                const bits = Number(component.state.value ?? 0) & 0x0f;
+                group.querySelectorAll("[data-dyn-dip-slider]").forEach((slider) => {
+                    const bit = Number(slider.dataset.dynDipSlider);
+                    if (!Number.isInteger(bit) || bit < 0 || bit >= 4)
+                        return;
+                    const bitActive = ((bits >>> bit) & 1) === 1;
+                    setDynAttr(slider, "y", bitActive ? "28" : "50");
+                    slider.classList.toggle("active", bitActive);
+                });
+            }
+            else if (component.kind === "CLOCK") {
+                const wave = dynQ(group, '[data-dyn="clock-wave"]');
+                if (wave)
+                    wave.classList.toggle("high", component.state.value === 1);
             }
             else if (component.kind === "A_ADUC_ADC_IN") {
                 const outOfRange = component.state.outOfRange === true;
@@ -5321,68 +6934,68 @@ export function createLogicEditor(options) {
                 const hex = code.toString(16).toUpperCase().padStart(3, "0");
                 const voltage = Number(component.state.measuredVoltage ?? 0);
                 group.classList.toggle("logicAducAdcOutOfRange", outOfRange);
-                const bodyRect = group.querySelector('[data-dyn="aduc-adc-body"]');
+                const bodyRect = dynQ(group, '[data-dyn="aduc-adc-body"]');
                 if (bodyRect)
                     bodyRect.classList.toggle("logicAducAdcOutOfRange", outOfRange);
-                const codeEl = group.querySelector('[data-dyn="aduc-adc-code"]');
+                const codeEl = dynQ(group, '[data-dyn="aduc-adc-code"]');
                 if (codeEl)
-                    codeEl.textContent = `AIN${channel} 0x${hex}`;
-                const voltEl = group.querySelector('[data-dyn="aduc-adc-voltage"]');
+                    setDynText(codeEl, `AIN${channel} 0x${hex}`);
+                const voltEl = dynQ(group, '[data-dyn="aduc-adc-voltage"]');
                 if (voltEl)
-                    voltEl.textContent = `${compactInstrumentValue(voltage, "V")}${outOfRange ? " !" : ""}`;
+                    setDynText(voltEl, `${compactInstrumentValue(voltage, "V")}${outOfRange ? " !" : ""}`);
             }
             else if (component.kind === "A_VOLTMETER" || component.kind === "A_AMMETER" || component.kind === "A_FREQUENCY_METER") {
-                const display = group.querySelector('[data-dyn="meter-display"]');
+                const display = dynQ(group, '[data-dyn="meter-display"]');
                 if (display) {
                     const value = component.kind === "A_FREQUENCY_METER"
                         ? Number(component.state.frequencyHz ?? 0)
                         : Number(component.state.displayValue ?? 0);
                     const unit = component.kind === "A_VOLTMETER" ? "V" : component.kind === "A_AMMETER" ? "A" : "Hz";
-                    display.textContent = compactInstrumentValue(value, unit);
+                    setDynText(display, compactInstrumentValue(value, unit));
                 }
             }
             else if (component.kind === "A_MULTIMETER") {
-                const display = group.querySelector('[data-dyn="xmm-display"]');
+                const display = dynQ(group, '[data-dyn="xmm-display"]');
                 if (display)
-                    display.textContent = formatXmmCanvasText(component);
-                const modeEl = group.querySelector('[data-dyn="xmm-mode"]');
+                    setDynText(display, formatXmmCanvasText(component));
+                const modeEl = dynQ(group, '[data-dyn="xmm-mode"]');
                 if (modeEl)
-                    modeEl.textContent = `XMM · ${formatXmmModeBadge(component)}`;
+                    setDynText(modeEl, `XMM · ${formatXmmModeBadge(component)}`);
             }
             else if (component.kind === "A_FUNCTION_GEN") {
-                const display = group.querySelector('[data-dyn="xfg-display"]');
+                const display = dynQ(group, '[data-dyn="xfg-display"]');
                 if (display)
-                    display.textContent = formatXfgCanvasSummary(component);
-                const wave = group.querySelector('[data-dyn="xfg-wave"]');
+                    setDynText(display, formatXfgCanvasSummary(component));
+                const wave = dynQ(group, '[data-dyn="xfg-wave"]');
                 if (wave)
-                    wave.setAttribute("d", buildXfgMiniWavePath(component));
+                    setDynAttr(wave, "d", buildXfgMiniWavePath(component));
             }
             else if (component.kind === "A_WATTMETER") {
-                const pEl = group.querySelector('[data-dyn="xwm-power"]');
+                const pEl = dynQ(group, '[data-dyn="xwm-power"]');
                 if (pEl)
-                    pEl.textContent = compactInstrumentValue(Number(component.state.powerW ?? 0), "W");
-                const pfEl = group.querySelector('[data-dyn="xwm-pf"]');
+                    setDynText(pEl, compactInstrumentValue(Number(component.state.powerW ?? 0), "W"));
+                const pfEl = dynQ(group, '[data-dyn="xwm-pf"]');
                 if (pfEl)
-                    pfEl.textContent = `PF ${Number(component.state.powerFactor ?? 1).toFixed(2)}`;
+                    setDynText(pfEl, `PF ${Number(component.state.powerFactor ?? 1).toFixed(2)}`);
             }
             else if (component.kind === "A_VOLTAGE_PROBE") {
-                const pv = group.querySelector('[data-dyn="probe-v"]');
+                const pv = dynQ(group, '[data-dyn="probe-v"]');
                 if (pv) {
                     const v = Number(component.state.displayValue ?? evaluation.analogPinVoltages?.get(`${component.id}:1`) ?? 0);
-                    pv.textContent = `V = ${formatSignedVoltageTag(v)}`;
+                    setDynText(pv, `V = ${formatSignedVoltageTag(v)}`);
                 }
             }
             else if (component.kind === "A_CURRENT_PROBE") {
-                const pi = group.querySelector('[data-dyn="probe-i"]');
+                const pi = dynQ(group, '[data-dyn="probe-i"]');
                 if (pi) {
                     const cur = Number(component.state.displayValue ?? evaluation.analogComponentCurrents?.get(component.id) ?? 0);
-                    pi.textContent = `I = ${compactInstrumentValue(cur, "A")}`;
+                    setDynText(pi, `I = ${compactInstrumentValue(cur, "A")}`);
                 }
             }
             else if (component.kind === "LOGIC_ANALYZER_8CH") {
-                const busEl = group.querySelector('[data-dyn="xla-bus"]');
+                const busEl = dynQ(group, '[data-dyn="xla-bus"]');
                 if (busEl)
-                    busEl.textContent = formatXlaBusHex(component);
+                    setDynText(busEl, formatXlaBusHex(component));
                 group.querySelectorAll("[data-dyn-la-ch]").forEach((dot) => {
                     const ch = Number(dot.dataset.dynLaCh);
                     if (!Number.isInteger(ch) || ch < 0 || ch > 7)
@@ -5390,73 +7003,106 @@ export function createLogicEditor(options) {
                     const val = evaluation.pinValues.get(`${component.id}:d${ch}`) ?? "Z";
                     const active = val === 1;
                     const conflict = val === "X";
-                    dot.setAttribute("fill", conflict ? "#ef4444" : active ? XLA_LED_COLORS[ch] : "#243547");
-                    dot.setAttribute("stroke", active ? "#e2e8f0" : "#475569");
+                    setDynAttr(dot, "fill", conflict ? "#ef4444" : active ? XLA_LED_COLORS[ch] : "#243547");
+                    setDynAttr(dot, "stroke", active ? "#e2e8f0" : "#475569");
                 });
             }
             else if (component.kind === "A_OSCILLOSCOPE_2CH") {
                 const paths = buildMiniScopePaths(component);
-                const traceA = group.querySelector('[data-dyn="scope-trace-a"]');
-                const traceB = group.querySelector('[data-dyn="scope-trace-b"]');
+                const traceA = dynQ(group, '[data-dyn="scope-trace-a"]');
+                const traceB = dynQ(group, '[data-dyn="scope-trace-b"]');
                 if (traceA)
-                    traceA.setAttribute("d", paths.a);
+                    setDynAttr(traceA, "d", paths.a);
                 if (traceB)
-                    traceB.setAttribute("d", paths.b);
+                    setDynAttr(traceB, "d", paths.b);
             }
-            else if (component.kind === "A_RGB_LED") {
-                const glow = group.querySelector('[data-dyn="analog-glow"]');
-                if (glow) {
-                    const red = Math.max(0, Math.min(1, Number(component.state.redBrightness ?? 0)));
-                    const green = Math.max(0, Math.min(1, Number(component.state.greenBrightness ?? 0)));
-                    const blue = Math.max(0, Math.min(1, Number(component.state.blueBrightness ?? 0)));
-                    const sum = red + green + blue;
-                    glow.setAttribute("style", `--logic-indicator-color:rgb(${Math.round(red * 255)},${Math.round(green * 255)},${Math.round(blue * 255)})`);
-                    glow.setAttribute("opacity", String(sum > 0.01 ? Math.min(0.75, 0.15 + sum / 4) : 0));
-                }
-            }
-            else if (["A_LED", "A_IR_LED", "A_LASER_DIODE", "A_LAMP"].includes(component.kind)) {
-                const glow = group.querySelector('[data-dyn="analog-glow"]');
-                if (glow) {
-                    const brightness = Math.max(0, Math.min(1, Number(component.state.brightness ?? 0)));
-                    const base = component.kind === "A_LAMP" ? 0.12 : 0.15;
-                    const mult = component.kind === "A_LAMP" ? 0.5 : 0.55;
-                    glow.setAttribute("opacity", String(brightness > 0.01 ? base + brightness * mult : 0));
-                }
-            }
-            else if (component.kind === "A_RELAY" || component.kind === "A_ANALOG_SWITCH") {
-                const activePath = group.querySelector('[data-dyn="analog-active"]');
-                if (activePath) {
-                    const on = component.kind === "A_RELAY" ? component.state.energized === true : component.state.closed === true;
-                    activePath.setAttribute("opacity", on ? "1" : "0");
-                }
-            }
-            else if (component.kind === "A_RELAY_SPDT") {
-                const activePath = group.querySelector('[data-dyn="analog-active"]');
-                if (activePath) {
-                    activePath.setAttribute("d", component.state.energized === true ? "M105 66 V104" : "M105 66 V28");
-                }
-            }
-        });
-        if (showDcNodeVoltages) {
-            svg.querySelectorAll(".logicNodeVoltageTag").forEach((tag) => {
-                const anchor = tag.dataset.nodeAnchor;
-                if (!anchor)
-                    return;
-                const v = evaluation.analogPinVoltages?.get(anchor);
-                if (v === undefined || !Number.isFinite(v))
-                    return;
-                const textEl = tag.querySelector("text");
-                const rectEl = tag.querySelector("rect");
-                const nextText = formatSignedVoltageTag(v);
-                if (textEl && textEl.textContent !== nextText) {
-                    textEl.textContent = nextText;
-                    if (rectEl) {
-                        const w = Math.max(46, nextText.length * 6.2 + 10);
-                        rectEl.setAttribute("x", (-w / 2).toFixed(1));
-                        rectEl.setAttribute("width", w.toFixed(1));
+            else if (isAnalogKind(component.kind)) {
+                if (component.kind === "A_RGB_LED") {
+                    const glow = dynQ(group, '[data-dyn="analog-glow"]');
+                    if (glow) {
+                        const red = Math.max(0, Math.min(1, Number(component.state.redBrightness ?? 0)));
+                        const green = Math.max(0, Math.min(1, Number(component.state.greenBrightness ?? 0)));
+                        const blue = Math.max(0, Math.min(1, Number(component.state.blueBrightness ?? 0)));
+                        const sum = red + green + blue;
+                        setDynAttr(glow, "style", `--logic-indicator-color:rgb(${Math.round(red * 255)},${Math.round(green * 255)},${Math.round(blue * 255)})`);
+                        setDynAttr(glow, "opacity", String(sum > 0.01 ? Math.min(0.75, 0.15 + sum / 4) : 0));
                     }
                 }
-            });
+                if (component.kind === "A_DUAL_COLOR_LED") {
+                    const glow = dynQ(group, '[data-dyn="analog-dual-glow"]');
+                    if (glow) {
+                        const red = Math.max(0, Math.min(1, Number(component.state.redBrightness ?? 0)));
+                        const green = Math.max(0, Math.min(1, Number(component.state.greenBrightness ?? 0)));
+                        const sum = red + green;
+                        setDynAttr(glow, "style", `--logic-indicator-color:rgb(${Math.round(red * 255)},${Math.round(green * 255)},0)`);
+                        setDynAttr(glow, "opacity", String(sum > 0.01 ? Math.min(0.75, 0.15 + sum / 3) : 0));
+                    }
+                }
+                if (component.kind === "A_OPTOCOUPLER") {
+                    const glow = dynQ(group, '[data-dyn="analog-opto-glow"]');
+                    if (glow) {
+                        setDynAttr(glow, "opacity", String(component.state.active === true ? 0.45 : 0));
+                    }
+                }
+                if (["A_LED", "A_IR_LED", "A_LASER_DIODE", "A_LAMP"].includes(component.kind)) {
+                    const glow = dynQ(group, '[data-dyn="analog-glow"]');
+                    if (glow) {
+                        const brightness = Math.max(0, Math.min(1, Number(component.state.brightness ?? 0)));
+                        const base = component.kind === "A_LAMP" ? 0.12 : 0.15;
+                        const mult = component.kind === "A_LAMP" ? 0.5 : 0.55;
+                        if (component.kind === "A_LED") {
+                            setDynAttr(glow, "style", `--logic-indicator-color:${normalizeIndicatorColor(component.props.color, "#ff3a2f")}`);
+                        }
+                        setDynAttr(glow, "opacity", String(brightness > 0.01 ? base + brightness * mult : 0));
+                    }
+                }
+                const dynSwitchSpec = resolveStatefulAnalogSymbol(component.kind, component.props, component.state, simulationTimeSeconds);
+                if (dynSwitchSpec) {
+                    const activePath = dynQ(group, '[data-dyn="analog-active"]');
+                    if (activePath) {
+                        if (activePath.getAttribute("d") !== dynSwitchSpec.bladePath) {
+                            setDynAttr(activePath, "d", dynSwitchSpec.bladePath);
+                        }
+                        activePath.classList.toggle("blown", Boolean(dynSwitchSpec.brokenState));
+                    }
+                    const linkagePath = dynQ(group, '[data-dyn="analog-linkage"]');
+                    if (linkagePath) {
+                        const nextLinkage = dynSwitchSpec.linkagePath ?? "";
+                        if (linkagePath.getAttribute("d") !== nextLinkage) {
+                            setDynAttr(linkagePath, "d", nextLinkage);
+                        }
+                    }
+                }
+                if (isVariableAnalogComponent(component.kind)) {
+                    const mutVal = dynQ(group, '[data-dyn="analog-mutable-primary"]');
+                    if (mutVal) {
+                        const nextPrimary = cleanEngineeringLabel(formatAnalogPrimaryValue(component));
+                        if (nextPrimary && mutVal.textContent !== nextPrimary)
+                            setDynText(mutVal, nextPrimary);
+                    }
+                }
+            }
+        }
+        if (showDcNodeVoltages) {
+            for (const tag of dom.nodeVoltageTags) {
+                const anchor = tag.dataset.nodeAnchor;
+                if (!anchor)
+                    continue;
+                const v = evaluation.analogPinVoltages?.get(anchor);
+                if (v === undefined || !Number.isFinite(v))
+                    continue;
+                const textEl = dynQ(tag, "text");
+                const rectEl = dynQ(tag, "rect");
+                const nextText = formatSignedVoltageTag(v);
+                if (textEl && textEl.textContent !== nextText) {
+                    setDynText(textEl, nextText);
+                    if (rectEl) {
+                        const w = Math.max(46, nextText.length * 6.2 + 10);
+                        setDynAttr(rectEl, "x", (-w / 2).toFixed(1));
+                        setDynAttr(rectEl, "width", w.toFixed(1));
+                    }
+                }
+            }
         }
     }
     function tick(now) {
@@ -5487,13 +7133,15 @@ export function createLogicEditor(options) {
                 const circuit = currentCircuit();
                 const hasLogicAnalyzer = circuit.components.some((c) => c.kind === "LOGIC_ANALYZER_8CH");
                 const needsAnalog = circuitNeedsContinuousAnalogStep(circuit) || hasMcuConnections(project) || hasLogicAnalyzer;
-                if (clocksChanged || (needsAnalog && now - lastEvalTimestamp >= 50)) {
+                const minInterval = clamp(Math.max(50, lastEvalDurationMs * 2.5), 50, 180);
+                if (clocksChanged || (needsAnalog && now - lastEvalTimestamp >= minInterval)) {
                     const rawDt = (now - lastEvalTimestamp) / 1000;
                     const stepDt = clamp(rawDt * simSpeedMultiplier, 1e-4, 0.05);
                     lastAnalogStepSeconds = stepDt;
                     simulationTimeSeconds += stepDt;
                     lastEvalTimestamp = now;
                     lastClockTime = now;
+                    const evalT0 = performance.now();
                     evaluation = evaluateCurrent();
                     syncSimPodUi();
                     updateCanvasDynamicDom();
@@ -5502,6 +7150,7 @@ export function createLogicEditor(options) {
                     updateInspectorLiveReadouts();
                     spreadsheetDock.updateLive();
                     winMgr.updateAll();
+                    lastEvalDurationMs = performance.now() - evalT0;
                 }
             }
         }
@@ -5568,20 +7217,11 @@ export function createLogicEditor(options) {
             return;
         }
         const wrap = div("logicScopeFullDialog");
-        const caption = div("logicScopeFullCaption");
-        const captionLeft = div("logicScopeFullCaptionLeft");
-        const title = document.createElement("strong");
-        title.textContent = "Oscilloscope";
-        captionLeft.appendChild(title);
-        const captionActions = div("logicScopeFullCaptionActions");
-        const run = textButton(running ? "Stop" : "Run", "logicScopeFullRun");
-        const close = textButton("×", "logicScopeFullClose");
-        captionActions.append(run, close);
-        caption.append(captionLeft, captionActions);
+        const run = textButton(running ? "Stop" : "Run", "logicScopeFullButton logicScopeFullRun");
         const plot = document.createElementNS(SVG_NS, "svg");
         plot.classList.add("logicScopeDialogPlot", "logicScopeFullPlot");
-        plot.setAttribute("viewBox", "0 0 900 420");
-        plot.style.maxHeight = "250px";
+        plot.setAttribute("viewBox", "0 0 828 256");
+        plot.setAttribute("preserveAspectRatio", "none");
         const readoutA = document.createElement("code");
         const readoutB = document.createElement("code");
         const readoutExt = document.createElement("code");
@@ -5628,7 +7268,9 @@ export function createLogicEditor(options) {
         const reverse = textButton("Reverse", "logicScopeFullButton");
         const save = textButton("Save", "logicScopeFullButton");
         const ext = textButton("Ext. trigger", "logicScopeFullButton");
-        tools.append(reverse, save, ext);
+        const toolsTop = div("logicScopeFullToolsTopRow");
+        toolsTop.append(run, save);
+        tools.append(toolsTop, reverse, ext);
         info.append(cursors, table, tools);
         const controls = div("logicScopeFullControls");
         const spinner = (value, down, up) => {
@@ -5678,28 +7320,33 @@ export function createLogicEditor(options) {
         const modeRow = div("logicScopeFullModeRow");
         modeRow.append(readoutA, readoutB, readoutExt);
         controls.appendChild(modeRow);
-        wrap.append(caption, plot, info, controls);
+        wrap.append(plot, info, controls);
+        const plotResizeObserver = typeof ResizeObserver !== "undefined"
+            ? new ResizeObserver(() => updateScopeDialogEntry(scopeEntry))
+            : null;
+        plotResizeObserver?.observe(plot);
         activeScopeDialog = scopeEntry;
         activeScopeDialogs.set(component.id, scopeEntry);
-        const winHandle = winMgr.openWindow({
+        winMgr.openWindow({
             id: winId,
             badge: "XSC",
             title: `${component.label} — Осцилограф (2 кан.)`,
             content: wrap,
-            width: 780,
-            height: 540,
-            minWidth: 520,
-            minHeight: 400,
+            width: 840,
+            height: 590,
+            minWidth: 640,
+            minHeight: 480,
             resizable: true,
+            className: "leBenchInstWin leScopeWin",
             onUpdate: () => updateScopeDialogEntry(scopeEntry),
             onClose: () => {
+                plotResizeObserver?.disconnect();
                 activeScopeDialogs.delete(component.id);
                 if (activeScopeDialog?.componentId === component.id)
                     activeScopeDialog = null;
             },
         });
         run.addEventListener("click", () => { setRunning(!running); });
-        close.addEventListener("click", () => winHandle.close());
         yt.addEventListener("click", () => mutate(() => { component.props.mode = "YT"; }));
         add.addEventListener("click", () => mutate(() => { component.props.mode = "XY"; }));
         chBToggle.addEventListener("click", () => mutate(() => {
@@ -5746,6 +7393,7 @@ export function createLogicEditor(options) {
         const plot = document.createElementNS(SVG_NS, "svg");
         plot.classList.add("logicScopeDialogPlot");
         plot.setAttribute("viewBox", "0 0 900 420");
+        plot.setAttribute("preserveAspectRatio", "none");
         const readouts = div("logicScopeReadouts");
         const readoutA = document.createElement("code");
         const readoutB = document.createElement("code");
@@ -5780,30 +7428,41 @@ export function createLogicEditor(options) {
             return;
         const samples = scopeSamples.get(component.id) ?? [];
         const plot = active.plot;
+        const W = Math.max(400, Math.round(plot.clientWidth || 828));
+        const H = Math.max(160, Math.round(plot.clientHeight || 256));
+        const divX = W / 10;
+        const divY = H / 8;
+        const midX = W / 2;
+        const midY = H / 2;
+        plot.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        plot.setAttribute("preserveAspectRatio", "none");
         plot.classList.toggle("reverseBg", component.props.reverseScope === true);
         plot.innerHTML = "";
-        plot.appendChild(svgElement("rect", { x: 0, y: 0, width: 900, height: 420, class: "logicScopeDialogBackground" }));
+        plot.appendChild(svgElement("rect", { x: 0, y: 0, width: W, height: H, class: "logicScopeDialogBackground" }));
         for (let i = 1; i < 10; i += 1)
-            plot.appendChild(svgElement("line", { x1: i * 90, y1: 0, x2: i * 90, y2: 420, class: "logicScopeDialogGrid" }));
+            plot.appendChild(svgElement("line", { x1: i * divX, y1: 0, x2: i * divX, y2: H, class: "logicScopeDialogGrid" }));
         for (let i = 1; i < 8; i += 1)
-            plot.appendChild(svgElement("line", { x1: 0, y1: i * 52.5, x2: 900, y2: i * 52.5, class: "logicScopeDialogGrid" }));
-        plot.appendChild(svgElement("line", { x1: 450, y1: 0, x2: 450, y2: 420, class: "logicScopeDialogAxis" }));
-        plot.appendChild(svgElement("line", { x1: 0, y1: 210, x2: 900, y2: 210, class: "logicScopeDialogAxis" }));
+            plot.appendChild(svgElement("line", { x1: 0, y1: i * divY, x2: W, y2: i * divY, class: "logicScopeDialogGrid" }));
+        plot.appendChild(svgElement("line", { x1: midX, y1: 0, x2: midX, y2: H, class: "logicScopeDialogAxis" }));
+        plot.appendChild(svgElement("line", { x1: 0, y1: midY, x2: W, y2: midY, class: "logicScopeDialogAxis" }));
         const mode = String(component.props.mode ?? "YT");
         const scaleA = Math.max(0.001, Number(component.props.voltsPerDivA ?? 1));
         const scaleB = Math.max(0.001, Number(component.props.voltsPerDivB ?? 1));
         const timeSpan = Math.max(0.001, Number(component.props.timePerDiv ?? 0.1) * 10);
-        const xOffset = Number(component.props.scopeXPos ?? 0) * 90;
-        const yOffset = Number(component.props.scopeYPos ?? 0) * 52.5;
+        const xOffset = Number(component.props.scopeXPos ?? 0) * divX;
+        const yOffset = Number(component.props.scopeYPos ?? 0) * divY;
         const latest = samples[samples.length - 1]?.t ?? simulationTimeSeconds;
+        const winStart = samples.length > 0 && samples[0].t >= 0 && latest < timeSpan ? 0 : latest - timeSpan;
         const visible = samples.filter((sample) => sample.t >= latest - timeSpan);
         const cursorT1 = clamp(Number(component.props.cursorT1 ?? 0.15), 0.05, 0.95);
         const cursorT2 = clamp(Number(component.props.cursorT2 ?? 0.65), 0.05, 0.95);
+        const ampSpanY = midY * 0.92;
+        const ampSpanX = midX * 0.95;
         if (mode === "XY") {
             const path = visible.map((sample, index) => {
-                const x = 450 + xOffset + Math.max(-1, Math.min(1, sample.a / (scaleA * 5))) * 430;
+                const x = midX + xOffset + Math.max(-1, Math.min(1, sample.a / (scaleA * 5))) * ampSpanX;
                 const polarity = component.props.reverseScope === true ? -1 : 1;
-                const y = 210 + yOffset - polarity * Math.max(-1, Math.min(1, sample.b / (scaleB * 4))) * 190;
+                const y = midY + yOffset - polarity * Math.max(-1, Math.min(1, sample.b / (scaleB * 4))) * ampSpanY;
                 return `${index ? "L" : "M"}${x.toFixed(2)} ${y.toFixed(2)}`;
             }).join(" ");
             if (path)
@@ -5811,10 +7470,16 @@ export function createLogicEditor(options) {
         }
         else {
             const trace = (key, scale, css) => {
-                const path = visible.map((sample, index) => {
-                    const x = (visible.length <= 1 ? 0 : (sample.t - (latest - timeSpan)) / timeSpan * 900) + xOffset;
+                if (visible.length === 1) {
                     const polarity = component.props.reverseScope === true ? -1 : 1;
-                    const y = 210 + yOffset - polarity * Math.max(-1, Math.min(1, sample[key] / (scale * 4))) * 190;
+                    const y = midY + yOffset - polarity * Math.max(-1, Math.min(1, visible[0][key] / (scale * 4))) * ampSpanY;
+                    plot.appendChild(svgElement("path", { d: `M0 ${y.toFixed(2)} L${W} ${y.toFixed(2)}`, class: css }));
+                    return;
+                }
+                const path = visible.map((sample, index) => {
+                    const x = ((sample.t - winStart) / timeSpan) * W + xOffset;
+                    const polarity = component.props.reverseScope === true ? -1 : 1;
+                    const y = midY + yOffset - polarity * Math.max(-1, Math.min(1, sample[key] / (scale * 4))) * ampSpanY;
                     return `${index ? "L" : "M"}${x.toFixed(2)} ${y.toFixed(2)}`;
                 }).join(" ");
                 if (path)
@@ -5826,18 +7491,18 @@ export function createLogicEditor(options) {
                 trace("b", scaleB, "logicScopeDialogTraceB");
             // Render interactive T1 / T2 vertical cursor lines
             const drawCursor = (ratio, name, stroke) => {
-                const cx = ratio * 900;
+                const cx = ratio * W;
                 plot.appendChild(svgElement("line", {
                     x1: cx,
                     y1: 0,
                     x2: cx,
-                    y2: 420,
+                    y2: H,
                     stroke,
                     "stroke-width": 1.25,
                     "stroke-dasharray": "6 4",
                     opacity: 0.85,
                 }));
-                const label = svgElement("text", { x: Math.min(880, cx + 5), y: 16, fill: stroke, "font-size": 12, "font-weight": 700 });
+                const label = svgElement("text", { x: Math.min(W - 22, cx + 5), y: 15, fill: stroke, "font-size": 11, "font-weight": 700 });
                 label.textContent = name;
                 plot.appendChild(label);
             };
@@ -6124,12 +7789,12 @@ export function createLogicEditor(options) {
             const targetHeight = targetWidth / aspect;
             viewport = { x: minX - (targetWidth - width) / 2, y: minY - (targetHeight - height) / 2, width: targetWidth, height: targetHeight };
         }
-        renderCanvas();
+        applyViewportTransform();
     }
     // Anchor-stable zoom used by the HUD buttons; the wheel zoom anchors on the
     // cursor instead.
     function zoomViewport(factor) {
-        const nextWidth = clamp(viewport.width * factor, 420, 16000);
+        const nextWidth = clamp(viewport.width * factor, 90, 16000);
         const scale = nextWidth / viewport.width;
         const centerX = viewport.x + viewport.width / 2;
         const centerY = viewport.y + viewport.height / 2;
@@ -6150,11 +7815,13 @@ export function createLogicEditor(options) {
             }
             selectedNoteId = null;
         }
+        const prevMembership = captureNetWireMembership(currentCircuit());
         const componentIds = new Set(selectedIds);
         currentCircuit().components = currentCircuit().components.filter((item) => !componentIds.has(item.id));
         currentCircuit().wires = currentCircuit().wires.filter((wire) => !selectedWireIds.has(wire.id) &&
             !componentIds.has(wire.from.componentId) &&
             !componentIds.has(wire.to.componentId));
+        stabilizeCircuitNetWireColors(currentCircuit(), prevMembership);
         clearSelection();
         persistProject();
         renderAll();
@@ -6183,21 +7850,24 @@ export function createLogicEditor(options) {
                 autoDefaultWires.push(wire);
             }
         }
+        const rotatedComps = [];
         for (const component of circuit.components) {
             if (!selectedIds.has(component.id))
                 continue;
             const current = component.rotation ?? 0;
             component.rotation = ((current + 270) % 360);
+            rotatedComps.push(component);
         }
+        wireStructureVersion += 1;
         for (const wire of autoDefaultWires) {
-            const fromComp = circuit.components.find((item) => item.id === wire.from.componentId);
-            const toComp = circuit.components.find((item) => item.id === wire.to.componentId);
+            const fromComp = findComponentFast(wire.from.componentId);
+            const toComp = findComponentFast(wire.to.componentId);
             if (!fromComp || !toComp)
                 continue;
-            wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId);
+            wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId, wire.id);
         }
         persistProject();
-        renderAll();
+        refreshComponentsInPlace(rotatedComps, true);
     }
     function rotateSelectionClockwise() {
         if (!selectedIds.size) {
@@ -6212,29 +7882,32 @@ export function createLogicEditor(options) {
                 continue;
             if (!selectedIds.has(wire.from.componentId) && !selectedIds.has(wire.to.componentId))
                 continue;
-            const fromComp = circuit.components.find((item) => item.id === wire.from.componentId);
-            const toComp = circuit.components.find((item) => item.id === wire.to.componentId);
+            const fromComp = findComponentFast(wire.from.componentId);
+            const toComp = findComponentFast(wire.to.componentId);
             if (!fromComp || !toComp)
                 continue;
             if (checkWireIsAutoDefault(wire, fromComp, toComp)) {
                 autoDefaultWires.push(wire);
             }
         }
+        const rotatedComps = [];
         for (const component of circuit.components) {
             if (!selectedIds.has(component.id))
                 continue;
             const current = component.rotation ?? 0;
             component.rotation = ((current + 90) % 360);
+            rotatedComps.push(component);
         }
+        wireStructureVersion += 1;
         for (const wire of autoDefaultWires) {
-            const fromComp = circuit.components.find((item) => item.id === wire.from.componentId);
-            const toComp = circuit.components.find((item) => item.id === wire.to.componentId);
+            const fromComp = findComponentFast(wire.from.componentId);
+            const toComp = findComponentFast(wire.to.componentId);
             if (!fromComp || !toComp)
                 continue;
-            wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId);
+            wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId, wire.id);
         }
         persistProject();
-        renderAll();
+        refreshComponentsInPlace(rotatedComps, true);
         flashStatus(`Повернуто на 90°: ${selectedIds.size} елементів`);
     }
     function nudgeSelection(ndx, ndy) {
@@ -6255,8 +7928,8 @@ export function createLogicEditor(options) {
                 bothMovedWires.push(wire);
             }
             else {
-                const fromComp = circuit.components.find((item) => item.id === wire.from.componentId);
-                const toComp = circuit.components.find((item) => item.id === wire.to.componentId);
+                const fromComp = findComponentFast(wire.from.componentId);
+                const toComp = findComponentFast(wire.to.componentId);
                 if (fromComp && toComp && checkWireIsAutoDefault(wire, fromComp, toComp)) {
                     autoDefaultWires.push(wire);
                 }
@@ -6268,20 +7941,30 @@ export function createLogicEditor(options) {
             component.x = snap(component.x + ndx);
             component.y = snap(component.y + ndy);
         }
+        wireStructureVersion += 1;
         for (const wire of bothMovedWires) {
             if (Array.isArray(wire.bendPoints) && wire.bendPoints.length) {
-                wire.bendPoints = wire.bendPoints.map((pt) => ({ x: snap(pt.x + ndx), y: snap(pt.y + ndy) }));
+                const wasAuto = autoAssignedBends.has(wire.bendPoints);
+                const shifted = wire.bendPoints.map((pt) => ({ x: snap(pt.x + ndx), y: snap(pt.y + ndy) }));
+                if (wasAuto)
+                    autoAssignedBends.add(shifted);
+                wire.bendPoints = shifted;
             }
         }
         for (const wire of autoDefaultWires) {
-            const fromComp = circuit.components.find((item) => item.id === wire.from.componentId);
-            const toComp = circuit.components.find((item) => item.id === wire.to.componentId);
+            const fromComp = findComponentFast(wire.from.componentId);
+            const toComp = findComponentFast(wire.to.componentId);
             if (!fromComp || !toComp)
                 continue;
-            wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId);
+            wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId, wire.id);
         }
         persistProject();
-        renderAll();
+        updateDraggedComponentsDom(selectedIds.values(), true);
+        refreshWireLayerDom();
+        evaluation = evaluateCurrent();
+        updateCanvasDynamicDom();
+        renderProperties();
+        updateStatus();
     }
     function copySelection() {
         const circuit = currentCircuit();
@@ -6313,9 +7996,19 @@ export function createLogicEditor(options) {
     function pasteSelection() {
         if (!clipboard?.components.length)
             return;
+        if (floatingPaste)
+            finalizeFloatingPaste();
         snapshot();
-        pasteOffset += 40;
         const circuit = currentCircuit();
+        const boxes = clipboard.components.map((c) => getComponentBounds(c, project));
+        const minX = Math.min(...boxes.map((b) => b.x));
+        const minY = Math.min(...boxes.map((b) => b.y));
+        const maxX = Math.max(...boxes.map((b) => b.x + b.width));
+        const maxY = Math.max(...boxes.map((b) => b.y + b.height));
+        const anchor = wireCursor ?? { x: viewport.x + viewport.width / 2, y: viewport.y + viewport.height / 2 };
+        const compStep = gridStep <= 1 ? STANDARD_GRID_UNITS : gridStep;
+        const offX = snapToGrid(anchor.x - (minX + maxX) / 2, compStep);
+        const offY = snapToGrid(anchor.y - (minY + maxY) / 2, compStep);
         const usedCompIds = new Set(circuit.components.map((item) => item.id));
         const usedWireIds = new Set(circuit.wires.map((item) => item.id));
         const idMap = new Map();
@@ -6324,8 +8017,8 @@ export function createLogicEditor(options) {
             const copy = structuredClone(source);
             copy.id = createStableId(source.kind.toLowerCase(), usedCompIds);
             usedCompIds.add(copy.id);
-            copy.x = snap(source.x + pasteOffset);
-            copy.y = snap(source.y + pasteOffset);
+            copy.x = source.x + offX;
+            copy.y = source.y + offY;
             assignUniqueReference(copy);
             circuit.components.push(copy);
             idMap.set(source.id, copy.id);
@@ -6341,26 +8034,138 @@ export function createLogicEditor(options) {
             usedWireIds.add(copy.id);
             copy.from.componentId = fromId;
             copy.to.componentId = toId;
+            if (!copy.netName || !copy.netName.trim()) {
+                copy.color = undefined;
+            }
             if (copy.bendPoints)
-                copy.bendPoints = copy.bendPoints.map((point) => ({ x: point.x + pasteOffset, y: point.y + pasteOffset }));
+                copy.bendPoints = copy.bendPoints.map((point) => ({ x: point.x + offX, y: point.y + offY }));
             return [copy];
         });
+        stabilizeCircuitNetWireColors(circuit);
         circuit.wires.push(...wireCopies);
+        stabilizeCircuitNetWireColors(circuit);
         selectedIds = new Set(copies.map((item) => item.id));
         selectedWireIds = new Set(wireCopies.map((item) => item.id));
         syncPrimarySelection();
+        floatingPaste = {
+            componentIds: copies.map((c) => c.id),
+            wireIds: wireCopies.map((w) => w.id),
+            anchor: { x: anchor.x, y: anchor.y },
+            appliedDx: 0,
+            appliedDy: 0,
+        };
+        renderAll();
+        flashStatus(tr("Клацніть, щоб поставити вставлене (Esc — скасувати)", "Click to place pasted items (Esc — cancel)"));
+    }
+    function moveFloatingPaste(world) {
+        if (!floatingPaste)
+            return;
+        const compStep = gridStep <= 1 ? STANDARD_GRID_UNITS : gridStep;
+        const dx = snapToGrid(world.x - floatingPaste.anchor.x, compStep);
+        const dy = snapToGrid(world.y - floatingPaste.anchor.y, compStep);
+        if (dx === floatingPaste.appliedDx && dy === floatingPaste.appliedDy)
+            return;
+        floatingPaste.appliedDx = dx;
+        floatingPaste.appliedDy = dy;
+        // Cheap preview: only shift the pasted SVG nodes; the model is updated once on placement.
+        if (!floatingPaste.nodes) {
+            const compIds = new Set(floatingPaste.componentIds);
+            const wireIds = new Set(floatingPaste.wireIds);
+            const seen = new Set();
+            const nodes = [];
+            const pushNode = (node) => {
+                if (seen.has(node))
+                    return;
+                seen.add(node);
+                nodes.push(node);
+            };
+            svg.querySelectorAll(".logicComponent[data-component-id]").forEach((node) => {
+                if (compIds.has(node.dataset.componentId ?? ""))
+                    pushNode(node);
+            });
+            svg.querySelectorAll(".logicWireGroup[data-wire-id]").forEach((node) => {
+                if (wireIds.has(node.dataset.wireId ?? ""))
+                    pushNode(node);
+            });
+            svg.querySelectorAll("[data-floating-paste]").forEach(pushNode);
+            floatingPaste.nodes = nodes.map((node) => ({ node, base: node.getAttribute("transform") ?? "" }));
+        }
+        for (const { node, base } of floatingPaste.nodes) {
+            node.setAttribute("transform", base ? `translate(${dx} ${dy}) ${base}` : `translate(${dx} ${dy})`);
+        }
+    }
+    function finalizeFloatingPaste() {
+        if (!floatingPaste)
+            return;
+        const { appliedDx: dx, appliedDy: dy } = floatingPaste;
+        const ids = new Set(floatingPaste.componentIds);
+        const wireIds = new Set(floatingPaste.wireIds);
+        floatingPaste = null;
+        const circuit = currentCircuit();
+        const pastedComps = [];
+        for (const comp of circuit.components) {
+            if (!ids.has(comp.id))
+                continue;
+            comp.x += dx;
+            comp.y += dy;
+            pastedComps.push(comp);
+        }
+        for (const wire of circuit.wires) {
+            if (!wireIds.has(wire.id))
+                continue;
+            if (wire.bendPoints) {
+                wire.bendPoints = wire.bendPoints.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+            }
+        }
+        const snappedStructure = reattachFreeWireEndpoints(ids) || autoConnectCoincidentPins(ids);
+        clearSelection();
         persistProject();
+        evaluation = evaluateCurrent();
+        if (snappedStructure) {
+            renderAll();
+            return;
+        }
+        const dom = getSvgDomCache();
+        for (const comp of pastedComps) {
+            const group = dom.compGroupsById.get(comp.id);
+            if (group) {
+                const size = getComponentSize(comp, project);
+                group.setAttribute("transform", `translate(${comp.x} ${comp.y}) rotate(${comp.rotation ?? 0} ${size.width / 2} ${size.height / 2})`);
+            }
+        }
+        refreshWireLayerDom();
+        syncSelectionDom();
+        updateCanvasDynamicDom();
+        renderProperties();
+        updateStatus();
+    }
+    function cancelFloatingPaste() {
+        if (!floatingPaste)
+            return;
+        const ids = new Set(floatingPaste.componentIds);
+        const wireIds = new Set(floatingPaste.wireIds);
+        floatingPaste = null;
+        const circuit = currentCircuit();
+        circuit.components = circuit.components.filter((c) => !ids.has(c.id));
+        circuit.wires = circuit.wires.filter((w) => !wireIds.has(w.id));
+        history.pop();
+        clearSelection();
+        updateToolbarState();
         renderAll();
     }
     function removeComponent(componentId) {
         const circuit = currentCircuit();
+        const prevMembership = captureNetWireMembership(circuit);
         circuit.components = circuit.components.filter((item) => item.id !== componentId);
         circuit.wires = circuit.wires.filter((wire) => wire.from.componentId !== componentId && wire.to.componentId !== componentId);
+        stabilizeCircuitNetWireColors(circuit, prevMembership);
     }
     function removeInvalidWires(component) {
         const valid = new Set(getComponentPins(component, project).map((pin) => pin.id));
+        const prevMembership = captureNetWireMembership(currentCircuit());
         currentCircuit().wires = currentCircuit().wires.filter((wire) => (wire.from.componentId !== component.id || valid.has(wire.from.pinId)) &&
             (wire.to.componentId !== component.id || valid.has(wire.to.pinId)));
+        stabilizeCircuitNetWireColors(currentCircuit(), prevMembership);
     }
     function clearSelection() {
         selectedIds.clear();
@@ -6405,7 +8210,9 @@ export function createLogicEditor(options) {
         selectedIds = new Set(currentCircuit().components.map((item) => item.id));
         selectedWireIds = new Set(currentCircuit().wires.filter((item) => item.mode !== "air").map((item) => item.id));
         syncPrimarySelection();
-        renderAll();
+        syncSelectionDom();
+        renderProperties();
+        updateStatus();
     }
     function syncPrimarySelection(preferredComponent = null, preferredWire = null) {
         selectedId = preferredComponent && selectedIds.has(preferredComponent) ? preferredComponent : selectedIds.values().next().value ?? null;
@@ -6493,11 +8300,34 @@ export function createLogicEditor(options) {
         return `${comp?.label ?? compId}.${pinId ?? "?"}`;
     }
     function renderDiagnosticsPanel() {
+        const conflictsCount = evaluation.conflicts.size;
+        const warningsCount = evaluation.warnings.length;
+        const analogErrorsCount = evaluation.analogErrors?.length ?? 0;
+        if (!diagOpen &&
+            ercBadgeCache &&
+            ercBadgeCache.version === wireStructureVersion &&
+            ercBadgeCache.circuitId === currentCircuitId &&
+            ercBadgeCache.conflicts === conflictsCount &&
+            ercBadgeCache.warnings === warningsCount &&
+            ercBadgeCache.analogErrors === analogErrorsCount &&
+            ercBadgeCache.storageWarning === storageWarning) {
+            return;
+        }
         const ercIssues = runElectricalRulesCheck(project, currentCircuitId, evaluation);
         const errors = ercIssues.filter((i) => i.severity === "error").map((i) => `[${i.code}] ${i.message}`);
         const warnings = ercIssues.filter((i) => i.severity === "warning").map((i) => `[${i.code}] ${i.message}`);
         if (storageWarning)
             warnings.push(storageWarning);
+        ercBadgeCache = {
+            version: wireStructureVersion,
+            circuitId: currentCircuitId,
+            conflicts: conflictsCount,
+            warnings: warningsCount,
+            analogErrors: analogErrorsCount,
+            storageWarning,
+            errCount: errors.length,
+            warnCount: warnings.length,
+        };
         diagButton.classList.remove("error", "hasErrors", "warning", "hasWarnings");
         if (errors.length > 0) {
             diagButton.classList.add("error", "hasErrors");
@@ -6558,10 +8388,7 @@ export function createLogicEditor(options) {
         }
         statusLeft.classList.toggle("hasIssues", issues.length > 0);
         statusCellSim.textContent = `${integrationMethod === "trapezoidal" ? "TRAP" : "TRAN"}: ${simulationTimeSeconds.toFixed(3)} s · ${simSpeedMultiplier}×`;
-        const routedCount = circuit.wires.filter((wire) => wire.mode !== "air").length;
-        const connectionCount = circuit.wires.filter((wire) => wire.mode === "air" && !isAirwireSatisfied(wire)).length;
-        const zoomPct = Math.round((1400 / viewport.width) * 100);
-        statusRight.textContent = `${circuit.components.length} ${tr("ел.", "pts")} · ${routedCount} ${tr("др.", "wires")}${connectionCount ? ` · ${connectionCount} net` : ""} · ${zoomPct}%`;
+        statusRight.textContent = formatStatusRightText(circuit);
         renderDiagnosticsPanel();
     }
     function flashStatus(message) {
@@ -6599,9 +8426,14 @@ export function createLogicEditor(options) {
             event.preventDefault();
             copySelection();
         }
+        else if (event.key === "F9") {
+            event.preventDefault();
+            perfPanel.toggle();
+        }
         else if (modifier && code === "KeyV" && !editingText) {
             event.preventDefault();
-            pasteSelection();
+            if (!event.repeat && !floatingPaste)
+                pasteSelection();
         }
         else if (modifier && code === "KeyX" && !editingText) {
             event.preventDefault();
@@ -6660,13 +8492,16 @@ export function createLogicEditor(options) {
         else if (pendingWire && event.key === "Backspace" && !editingText) {
             event.preventDefault();
             if (pendingBends.length > 0) {
-                pendingBends.pop();
+                const prevBends = pendingBendUndo.pop();
+                if (prevBends)
+                    pendingBends = prevBends;
+                else
+                    pendingBends.pop();
                 updateWirePreview();
                 flashStatus(`Скасовано останній кут дроту (залишилось: ${pendingBends.length})`);
             }
             else {
                 cancelPendingConnection();
-                renderCanvas();
                 updateStatus();
                 flashStatus("Побудову з’єднання скасовано");
             }
@@ -6686,6 +8521,10 @@ export function createLogicEditor(options) {
             const ndy = event.key === "ArrowUp" ? -step : event.key === "ArrowDown" ? step : 0;
             nudgeSelection(ndx, ndy);
         }
+        else if (event.key === "Escape" && floatingPaste) {
+            event.preventDefault();
+            cancelFloatingPaste();
+        }
         else if (event.key === "Escape") {
             if (!pendingWire &&
                 !isComponentTool(tool) &&
@@ -6698,15 +8537,33 @@ export function createLogicEditor(options) {
                 return;
             }
             event.preventDefault();
+            const hadNetHighlight = highlightedNetId !== null;
+            highlightedNetId = null;
             closeDropdown();
             closeWireColorPopover();
+            wirePreviewPath?.remove();
             cancelPendingConnection();
             pendingCustomCircuitId = null;
             pendingPlacementProps = null;
             pendingPlacementRotation = 0;
+            pendingTextNote = null;
+            const hadActiveDrag = Boolean(dragState?.moved || bendDragState || wireDragState || noteDragState);
+            dragState = null;
+            dragFramePending = false;
             bendDragState = null;
             wireDragState = null;
-            marqueeState = null;
+            noteDragState = null;
+            if (hadActiveDrag && preDragProject) {
+                project = preDragProject;
+                currentCircuitId = project.circuits[currentCircuitId] ? currentCircuitId : project.rootCircuitId;
+                evaluation = evaluateCurrent();
+            }
+            preDragProject = null;
+            if (marqueeState) {
+                marqueeRect?.remove();
+                marqueeState = null;
+                marqueeRect = null;
+            }
             if (diagOpen) {
                 diagOpen = false;
                 diagPanel.classList.add("hidden");
@@ -6714,7 +8571,14 @@ export function createLogicEditor(options) {
             clearSelection();
             clearHoveredPin();
             setTool("select");
-            renderAll();
+            if (hadNetHighlight || hadActiveDrag) {
+                renderCanvas();
+            }
+            else {
+                syncSelectionDom();
+            }
+            renderProperties();
+            updateStatus();
         }
         else if (!modifier && !event.altKey && !editingText && event.key.length === 1) {
             const pressedKey = event.key.toUpperCase();
@@ -6747,7 +8611,7 @@ export function createLogicEditor(options) {
                     }
                 }
                 persistProject();
-                renderAll();
+                applyLiveActuationUpdate();
                 if (summary.length)
                     flashStatus(summary.join(" • "));
             }
@@ -6759,11 +8623,262 @@ export function createLogicEditor(options) {
             svg.classList.remove("panReady");
         }
     }
+    function computePlacementPosition(kind, world, rotation) {
+        const size = getComponentSize({ kind }, project);
+        if (kind === "A_GND") {
+            const tempGnd = {
+                id: "__gnd_anchor_tmp",
+                kind: "A_GND",
+                label: "GND",
+                x: 0,
+                y: 0,
+                rotation,
+                props: {},
+                state: {},
+            };
+            const pinOffset = getPinPosition(tempGnd, "1", project);
+            const gndPinDef = getComponentPins(tempGnd, project)[0];
+            if (gndPinDef) {
+                let bestPinPos = null;
+                let bestDist = 12;
+                const circuit = currentCircuit();
+                for (const comp of circuit.components) {
+                    for (const p of getComponentPins(comp, project)) {
+                        if (!resolveWireConnection(gndPinDef, p).ok)
+                            continue;
+                        const pos = getPinPosition(comp, p.id, project);
+                        const dist = Math.hypot(world.x - pos.x, world.y - pos.y);
+                        if (dist <= bestDist) {
+                            bestDist = dist;
+                            bestPinPos = pos;
+                        }
+                    }
+                }
+                if (bestPinPos) {
+                    return {
+                        x: bestPinPos.x - pinOffset.x,
+                        y: bestPinPos.y - pinOffset.y,
+                    };
+                }
+                const wireNetIds = computeWireNetIds(circuit);
+                const routedGeometries = [];
+                for (const w of circuit.wires) {
+                    if (w.mode === "air")
+                        continue;
+                    const fc = circuit.components.find((c) => c.id === w.from.componentId);
+                    const tc = circuit.components.find((c) => c.id === w.to.componentId);
+                    if (!fc || !tc)
+                        continue;
+                    const fPos = getPinPosition(fc, w.from.pinId, project);
+                    const tPos = getPinPosition(tc, w.to.pinId, project);
+                    const handles = Array.isArray(w.bendPoints) && w.bendPoints.length
+                        ? w.bendPoints.filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y))
+                        : routeWireComponentEndpoints(fc, w.from.pinId, tc, w.to.pinId, w.id);
+                    routedGeometries.push({
+                        id: w.id,
+                        netId: wireNetIds.get(w.id) ?? w.id,
+                        points: orthogonalRoutePoints(fPos, handles, tPos),
+                    });
+                }
+                if (routedGeometries.length > 0) {
+                    const hit = findNearestWireSegmentHit(world, routedGeometries, 10, Math.min(STANDARD_GRID_UNITS, effectiveWireGrid()));
+                    if (hit) {
+                        return {
+                            x: hit.point.x - pinOffset.x,
+                            y: hit.point.y - pinOffset.y,
+                        };
+                    }
+                }
+            }
+            return {
+                x: snapToStandard10(world.x - pinOffset.x),
+                y: snapToStandard10(world.y - pinOffset.y),
+            };
+        }
+        return {
+            x: snapToStandard10(world.x - size.width / 2),
+            y: snapToStandard10(world.y - size.height / 2),
+        };
+    }
+    function autoConnectCoincidentPins(movedComponentIds) {
+        const circuit = currentCircuit();
+        let connectedAny = false;
+        for (const compId of movedComponentIds) {
+            const compA = circuit.components.find((c) => c.id === compId);
+            if (!compA)
+                continue;
+            const pinsA = getComponentPins(compA, project);
+            for (const pinA of pinsA) {
+                const posA = getPinPosition(compA, pinA.id, project);
+                for (const compB of circuit.components) {
+                    if (compB.id === compA.id)
+                        continue;
+                    if (compB.kind !== "CUSTOM" &&
+                        (posA.x < compB.x - 80 || posA.x > compB.x + 280 || posA.y < compB.y - 80 || posA.y > compB.y + 280)) {
+                        continue;
+                    }
+                    const pinsB = getComponentPins(compB, project);
+                    for (const pinB of pinsB) {
+                        const posB = getPinPosition(compB, pinB.id, project);
+                        if (Math.hypot(posA.x - posB.x, posA.y - posB.y) > 1.5)
+                            continue;
+                        const compat = resolveWireConnection(pinA, pinB);
+                        if (!compat.ok)
+                            continue;
+                        const epA = { componentId: compA.id, pinId: pinA.id };
+                        const epB = { componentId: compB.id, pinId: pinB.id };
+                        const fromEndpoint = compat.swapped ? epB : epA;
+                        const toEndpoint = compat.swapped ? epA : epB;
+                        const analogConnection = compat.kind === "analog";
+                        const exists = circuit.wires.some((w) => (w.mode ?? "wire") !== "air" && endpointsMatch(w, fromEndpoint, toEndpoint, analogConnection));
+                        if (exists || routedEndpointsConnected(fromEndpoint, toEndpoint))
+                            continue;
+                        circuit.wires = circuit.wires.filter((w) => !(w.mode === "air" && endpointsMatch(w, fromEndpoint, toEndpoint, true)));
+                        if (!connectedAny) {
+                            stabilizeCircuitNetWireColors(circuit);
+                        }
+                        const usedWireIds = new Set(circuit.wires.map((item) => item.id));
+                        circuit.wires.push({
+                            id: createStableId("wire", usedWireIds),
+                            from: fromEndpoint,
+                            to: { ...toEndpoint },
+                            mode: "wire",
+                            bendPoints: [],
+                        });
+                        connectedAny = true;
+                    }
+                }
+            }
+        }
+        if (connectedAny) {
+            stabilizeCircuitNetWireColors(circuit);
+            pruneSatisfiedAirwires();
+        }
+        return connectedAny;
+    }
+    function tryConnectPlacedComponentToWire(component) {
+        const circuit = currentCircuit();
+        const pinsA = getComponentPins(component, project);
+        if (!pinsA.length)
+            return false;
+        const wireNetIds = computeWireNetIds(circuit);
+        const routedGeometries = [];
+        for (const w of circuit.wires) {
+            if (w.mode === "air")
+                continue;
+            if (w.from.componentId === component.id || w.to.componentId === component.id)
+                continue;
+            const fPos = resolveWireEndpointPosition(circuit, w.from);
+            const tPos = resolveWireEndpointPosition(circuit, w.to);
+            if (!fPos || !tPos)
+                continue;
+            const fc = circuit.components.find((c) => c.id === w.from.componentId);
+            const tc = circuit.components.find((c) => c.id === w.to.componentId);
+            const handles = Array.isArray(w.bendPoints) && w.bendPoints.length
+                ? w.bendPoints.filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y))
+                : fc && tc
+                    ? routeWireComponentEndpoints(fc, w.from.pinId, tc, w.to.pinId, w.id)
+                    : defaultWireBendPoints(fPos, tPos, effectiveWireGrid());
+            routedGeometries.push({
+                id: w.id,
+                netId: wireNetIds.get(w.id) ?? w.id,
+                points: orthogonalRoutePoints(fPos, handles, tPos),
+                wire: w,
+            });
+        }
+        if (!routedGeometries.length)
+            return false;
+        let connectedAny = false;
+        const connectedNetsForComponent = new Set();
+        for (const pinA of pinsA) {
+            const posA = getPinPosition(component, pinA.id, project);
+            const hit = findNearestWireSegmentHit(posA, routedGeometries, 3, Math.min(STANDARD_GRID_UNITS, effectiveWireGrid()));
+            if (!hit || connectedNetsForComponent.has(hit.netId))
+                continue;
+            const targetGeom = routedGeometries.find((g) => g.id === hit.wireId);
+            if (!targetGeom || targetGeom.points.length < 2)
+                continue;
+            let bestSegIdx = 1;
+            let bestDist = Infinity;
+            let snappedHit = { x: posA.x, y: posA.y };
+            for (let i = 1; i < targetGeom.points.length; i += 1) {
+                const a = targetGeom.points[i - 1];
+                const b = targetGeom.points[i];
+                const px = clamp(posA.x, Math.min(a.x, b.x), Math.max(a.x, b.x));
+                const py = clamp(posA.y, Math.min(a.y, b.y), Math.max(a.y, b.y));
+                const d = Math.hypot(posA.x - px, posA.y - py);
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestSegIdx = i;
+                    snappedHit = { x: px, y: py };
+                }
+            }
+            if (bestDist > 2.5)
+                continue;
+            for (const [ep, toStart] of [
+                [targetGeom.wire.from, true],
+                [targetGeom.wire.to, false],
+            ]) {
+                const candComp = circuit.components.find((c) => c.id === ep.componentId);
+                const candPin = candComp ? getComponentPins(candComp, project).find((p) => p.id === ep.pinId) : undefined;
+                if (!candComp || !candPin)
+                    continue;
+                const compat = resolveWireConnection(pinA, candPin);
+                if (!compat.ok)
+                    continue;
+                const epSelf = { componentId: component.id, pinId: pinA.id };
+                const fromEndpoint = compat.swapped ? { ...ep } : epSelf;
+                const toEndpoint = compat.swapped ? epSelf : { ...ep };
+                if (routedEndpointsConnected(fromEndpoint, toEndpoint))
+                    break;
+                const tailPoints = toStart
+                    ? [posA, snappedHit, ...targetGeom.points.slice(0, bestSegIdx).reverse()]
+                    : [posA, snappedHit, ...targetGeom.points.slice(bestSegIdx)];
+                const orientedPoints = simplifyOrthogonalPolyline(compat.swapped ? [...tailPoints].reverse() : tailPoints);
+                const corners = routeCornerHandles(orientedPoints);
+                const bends = corners.length > 0
+                    ? corners
+                    : orientedPoints.length >= 2
+                        ? [{
+                                x: (orientedPoints[0].x + orientedPoints[orientedPoints.length - 1].x) / 2,
+                                y: (orientedPoints[0].y + orientedPoints[orientedPoints.length - 1].y) / 2,
+                            }]
+                        : [];
+                if (!connectedAny) {
+                    stabilizeCircuitNetWireColors(circuit);
+                }
+                const usedWireIds = new Set(circuit.wires.map((item) => item.id));
+                circuit.wires.push({
+                    id: createStableId("wire", usedWireIds),
+                    from: fromEndpoint,
+                    to: toEndpoint,
+                    mode: "wire",
+                    bendPoints: bends,
+                });
+                connectedNetsForComponent.add(hit.netId);
+                connectedAny = true;
+                break;
+            }
+        }
+        if (connectedAny) {
+            stabilizeCircuitNetWireColors(circuit);
+            pruneSatisfiedAirwires();
+        }
+        return connectedAny;
+    }
     function updatePlacementPreviewDom() {
         if (!wireCursor || !isComponentTool(tool))
             return;
         const expectedProps = pendingPlacementProps ? JSON.stringify(pendingPlacementProps) : "";
         let preview = svg.querySelector(".logicPlacementPreview");
+        const previewPos = computePlacementPosition(tool, wireCursor, pendingPlacementRotation);
+        const previewComponent = createComponent(tool, previewPos.x, previewPos.y);
+        previewComponent.id = "__placement_preview";
+        previewComponent.rotation = pendingPlacementRotation;
+        const libTitle = COMPONENT_LIBRARY.find((item) => item.kind === tool)?.title ?? previewComponent.label;
+        previewComponent.label = translateComponentTitle(tool, libTitle);
+        if (pendingPlacementProps)
+            Object.assign(previewComponent.props, pendingPlacementProps);
         if (!preview ||
             preview.dataset.previewKind !== String(tool) ||
             preview.dataset.previewRotation !== String(pendingPlacementRotation) ||
@@ -6774,14 +8889,6 @@ export function createLogicEditor(options) {
                 renderCanvas();
                 return;
             }
-            const size = getComponentSize({ kind: tool }, project);
-            const previewComponent = createComponent(tool, snapToStandard10(wireCursor.x - size.width / 2), snapToStandard10(wireCursor.y - size.height / 2));
-            previewComponent.id = "__placement_preview";
-            previewComponent.rotation = pendingPlacementRotation;
-            const libTitle = COMPONENT_LIBRARY.find((item) => item.kind === tool)?.title ?? previewComponent.label;
-            previewComponent.label = translateComponentTitle(tool, libTitle);
-            if (pendingPlacementProps)
-                Object.assign(previewComponent.props, pendingPlacementProps);
             preview = renderComponent(previewComponent);
             preview.classList.add("logicPlacementPreview");
             preview.dataset.previewKind = String(tool);
@@ -6789,12 +8896,12 @@ export function createLogicEditor(options) {
             preview.dataset.previewProps = expectedProps;
             preview.style.pointerEvents = "none";
             componentLayer.appendChild(preview);
+            syncTouchIndicatorDots(computeComponentTouchPoints([previewComponent], new Set(["__placement_preview"])));
             return;
         }
         const size = getComponentSize({ kind: tool }, project);
-        const x = snapToStandard10(wireCursor.x - size.width / 2);
-        const y = snapToStandard10(wireCursor.y - size.height / 2);
-        preview.setAttribute("transform", `translate(${x} ${y}) rotate(${pendingPlacementRotation} ${size.width / 2} ${size.height / 2})`);
+        preview.setAttribute("transform", `translate(${previewPos.x} ${previewPos.y}) rotate(${pendingPlacementRotation} ${size.width / 2} ${size.height / 2})`);
+        syncTouchIndicatorDots(computeComponentTouchPoints([previewComponent], new Set(["__placement_preview"])));
     }
     function screenToWorld(clientX, clientY) {
         const rect = svg.getBoundingClientRect();
@@ -6847,7 +8954,7 @@ export function createLogicEditor(options) {
         const destination = currentCircuit().components.find((item) => item.id === wire.to.componentId);
         if (!source || !destination)
             return (wire.bendPoints = []);
-        wire.bendPoints = routeWireComponentEndpoints(source, wire.from.pinId, destination, wire.to.pinId);
+        wire.bendPoints = routeWireComponentEndpoints(source, wire.from.pinId, destination, wire.to.pinId, wire.id);
         return wire.bendPoints;
     }
     function nextNetName() {
@@ -6860,6 +8967,129 @@ export function createLogicEditor(options) {
     function straightPath(from, to) {
         return `M${from.x} ${from.y} L${to.x} ${to.y}`;
     }
+    function resolveWireEndpointPosition(circuit, ep) {
+        if (isFreeWireEndpoint(ep))
+            return { x: Number(ep.freeX), y: Number(ep.freeY) };
+        const comp = circuit === currentCircuit()
+            ? findComponentFast(ep.componentId)
+            : circuit.components.find((item) => item.id === ep.componentId);
+        if (!comp)
+            return null;
+        return getPinPosition(comp, ep.pinId, project);
+    }
+    function createFreeWireEndpoint(wireId, side, pos) {
+        return {
+            componentId: FREE_WIRE_COMPONENT_ID,
+            pinId: `free_${wireId}_${side}_${freeEndpointSeq++}`,
+            freeX: pos.x,
+            freeY: pos.y,
+        };
+    }
+    function detachDraggedComponentsFromWires(state) {
+        if (state.detached)
+            return;
+        state.detached = true;
+        const circuit = currentCircuit();
+        const detachedWireIds = new Set();
+        for (const wire of circuit.wires) {
+            if (wire.mode === "air")
+                continue;
+            const fromMoved = state.origins.has(wire.from.componentId);
+            const toMoved = state.origins.has(wire.to.componentId);
+            if (fromMoved === toMoved)
+                continue;
+            const wo = state.wireOrigins.find((item) => item.wireId === wire.id);
+            const origFromPos = wo ? wo.origFromPos : resolveWireEndpointPosition(circuit, wire.from);
+            const origToPos = wo ? wo.origToPos : resolveWireEndpointPosition(circuit, wire.to);
+            if (!origFromPos || !origToPos)
+                continue;
+            const handles = wo ? wo.bendPoints : (wire.bendPoints ?? []);
+            const pts = orthogonalRoutePoints(origFromPos, handles, origToPos);
+            const corners = routeCornerHandles(pts);
+            wire.bendPoints = corners.length
+                ? corners
+                : [{ x: (origFromPos.x + origToPos.x) / 2, y: (origFromPos.y + origToPos.y) / 2 }];
+            if (fromMoved) {
+                wire.from = createFreeWireEndpoint(wire.id, "from", origFromPos);
+            }
+            else {
+                wire.to = createFreeWireEndpoint(wire.id, "to", origToPos);
+            }
+            detachedWireIds.add(wire.id);
+        }
+        if (detachedWireIds.size > 0) {
+            wireStructureVersion += 1;
+            state.wireOrigins = state.wireOrigins.filter((item) => !detachedWireIds.has(item.wireId));
+            state.dragAuxNodes = undefined;
+            evaluation = evaluateCurrent();
+            refreshWireLayerDom();
+            updateCanvasDynamicDom();
+            spreadsheetDock.updateLive();
+            winMgr.updateAll();
+            flashStatus(tr("Елемент від’єднано від дротів (Ctrl+ЛКМ)", "Component detached from wires (Ctrl+Drag)"));
+        }
+    }
+    function reattachFreeWireEndpoints(componentIds) {
+        const circuit = currentCircuit();
+        let reattached = false;
+        for (const compId of componentIds) {
+            const comp = circuit.components.find((item) => item.id === compId);
+            if (!comp)
+                continue;
+            const pinsA = getComponentPins(comp, project);
+            for (const pinA of pinsA) {
+                const posA = getPinPosition(comp, pinA.id, project);
+                for (const wire of circuit.wires) {
+                    if (wire.mode === "air")
+                        continue;
+                    for (const side of ["from", "to"]) {
+                        const ep = wire[side];
+                        const otherSide = side === "from" ? "to" : "from";
+                        const otherEp = wire[otherSide];
+                        if (!isFreeWireEndpoint(ep))
+                            continue;
+                        if (Math.hypot((ep.freeX ?? 0) - posA.x, (ep.freeY ?? 0) - posA.y) > 6)
+                            continue;
+                        if (otherEp.componentId === comp.id)
+                            continue;
+                        if (!isFreeWireEndpoint(otherEp)) {
+                            const otherComp = circuit.components.find((c) => c.id === otherEp.componentId);
+                            const otherPin = otherComp
+                                ? getComponentPins(otherComp, project).find((p) => p.id === otherEp.pinId)
+                                : undefined;
+                            if (!otherPin || !resolveWireConnection(pinA, otherPin).ok)
+                                continue;
+                        }
+                        wire[side] = { componentId: comp.id, pinId: pinA.id };
+                        if (!isFreeWireEndpoint(wire.from) && !isFreeWireEndpoint(wire.to)) {
+                            const fc = circuit.components.find((c) => c.id === wire.from.componentId);
+                            const tc = circuit.components.find((c) => c.id === wire.to.componentId);
+                            const fp = fc ? getComponentPins(fc, project).find((p) => p.id === wire.from.pinId) : undefined;
+                            const tp = tc ? getComponentPins(tc, project).find((p) => p.id === wire.to.pinId) : undefined;
+                            if (fp && tp) {
+                                const compat = resolveWireConnection(fp, tp);
+                                if (compat.ok && compat.swapped) {
+                                    const prevFrom = wire.from;
+                                    wire.from = wire.to;
+                                    wire.to = prevFrom;
+                                    if (Array.isArray(wire.bendPoints) && wire.bendPoints.length) {
+                                        wire.bendPoints = [...wire.bendPoints].reverse();
+                                    }
+                                }
+                            }
+                        }
+                        reattached = true;
+                    }
+                }
+            }
+        }
+        if (reattached) {
+            wireStructureVersion += 1;
+            stabilizeCircuitNetWireColors(circuit);
+            pruneSatisfiedAirwires();
+        }
+        return reattached;
+    }
     function wireRoute(wire, from, to, crossings = []) {
         if (wire.mode === "air")
             return { path: straightPath(from, to), handles: [] };
@@ -6871,7 +9101,7 @@ export function createLogicEditor(options) {
             const fromComp = currentCircuit().components.find((item) => item.id === wire.from.componentId);
             const toComp = currentCircuit().components.find((item) => item.id === wire.to.componentId);
             fallbackHandles = fromComp && toComp
-                ? routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId)
+                ? routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId, wire.id)
                 : defaultWireBendPoints(from, to, effectiveWireGrid());
         }
         const routePoints = orthogonalRoutePoints(from, fallbackHandles, to);
@@ -6881,21 +9111,42 @@ export function createLogicEditor(options) {
         return { path, handles: routeCornerHandles(routePoints) };
     }
     function wireHasConflict(wire) {
-        const source = currentCircuit().components.find((item) => item.id === wire.from.componentId);
-        const destination = currentCircuit().components.find((item) => item.id === wire.to.componentId);
-        if (!source || !destination || sameEndpoint(wire.from, wire.to))
-            return true;
-        const sourcePin = getComponentPins(source, project).find((pin) => pin.id === wire.from.pinId);
-        const destinationPin = getComponentPins(destination, project).find((pin) => pin.id === wire.to.pinId);
-        if (!sourcePin || !destinationPin)
-            return true;
-        const compat = resolveWireConnection(sourcePin, destinationPin);
-        if (!compat.ok || compat.swapped)
-            return true;
-        if (compat.kind === "digital" || compat.kind === "analog-to-digital") {
-            return evaluation.conflicts.has(`${wire.to.componentId}:${wire.to.pinId}`);
+        if (isFreeWireEndpoint(wire.from) || isFreeWireEndpoint(wire.to))
+            return false;
+        if (!wireStaticConflictCache || wireStaticConflictCache.version !== wireStructureVersion) {
+            wireStaticConflictCache = { version: wireStructureVersion, map: new Map() };
         }
-        return false;
+        let entry = wireStaticConflictCache.map.get(wire.id);
+        if (!entry) {
+            const source = findComponentFast(wire.from.componentId);
+            const destination = findComponentFast(wire.to.componentId);
+            if (!source || !destination || sameEndpoint(wire.from, wire.to)) {
+                entry = { hard: true, checkToKey: null };
+            }
+            else {
+                const sourcePin = getComponentPins(source, project).find((pin) => pin.id === wire.from.pinId);
+                const destinationPin = getComponentPins(destination, project).find((pin) => pin.id === wire.to.pinId);
+                if (!sourcePin || !destinationPin) {
+                    entry = { hard: true, checkToKey: null };
+                }
+                else {
+                    const compat = resolveWireConnection(sourcePin, destinationPin);
+                    if (!compat.ok || compat.swapped) {
+                        entry = { hard: true, checkToKey: null };
+                    }
+                    else if (compat.kind === "digital" || compat.kind === "analog-to-digital") {
+                        entry = { hard: false, checkToKey: `${wire.to.componentId}:${wire.to.pinId}` };
+                    }
+                    else {
+                        entry = { hard: false, checkToKey: null };
+                    }
+                }
+            }
+            wireStaticConflictCache.map.set(wire.id, entry);
+        }
+        if (entry.hard)
+            return true;
+        return entry.checkToKey !== null && evaluation.conflicts.has(entry.checkToKey);
     }
     function isValidWireTarget(component, pinId) {
         const pin = getComponentPins(component, project).find((item) => item.id === pinId);
@@ -6912,16 +9163,14 @@ export function createLogicEditor(options) {
         return resolveWireConnection(sourcePin, pin).ok;
     }
     function updateWireDom(wire) {
-        const group = Array.from(svg.querySelectorAll(".logicWireGroup"))
-            .find((item) => item.dataset.wireId === wire.id);
+        const group = getSvgDomCache().wireGroupsById.get(wire.id);
         if (!group)
             return;
-        const source = currentCircuit().components.find((item) => item.id === wire.from.componentId);
-        const destination = currentCircuit().components.find((item) => item.id === wire.to.componentId);
-        if (!source || !destination)
+        const circuit = currentCircuit();
+        const from = resolveWireEndpointPosition(circuit, wire.from);
+        const to = resolveWireEndpointPosition(circuit, wire.to);
+        if (!from || !to)
             return;
-        const from = getPinPosition(source, wire.from.pinId, project);
-        const to = getPinPosition(destination, wire.to.pinId, project);
         const route = wireRoute(wire, from, to);
         group.querySelectorAll(".logicWire, .logicWireHit").forEach((path) => path.setAttribute("d", route.path));
         if (wire.mode === "air") {
@@ -6943,41 +9192,79 @@ export function createLogicEditor(options) {
                 label.textContent = replacement.textContent;
             });
         }
-        const visible = group.querySelector(".logicWire");
+        const visible = dynQ(group, ".logicWire");
         if (visible) {
             const conflict = wireHasConflict(wire);
-            visible.classList.toggle("conflict", conflict);
-            const circuit = currentCircuit();
-            const wireNetIds = computeWireNetIds(circuit);
-            const netColors = assignDistinctNetWireColors(circuit, wireNetIds, theme === "dark");
-            const stroke = resolveRoutedWireStrokeColor(wire, wireNetIds, netColors);
-            if (stroke)
-                visible.style.stroke = stroke;
-            else
-                visible.style.removeProperty("stroke");
+            if (visible.classList.contains("conflict") !== conflict)
+                visible.classList.toggle("conflict", conflict);
+            const { netIds: wireNetIds, colors: netColors } = getCachedNetColors(circuit);
+            const stroke = resolveRoutedWireStrokeColor(wire, wireNetIds, netColors) ?? "";
+            if (visible.dataset.dynStroke !== stroke) {
+                visible.dataset.dynStroke = stroke;
+                if (stroke)
+                    visible.style.stroke = stroke;
+                else
+                    visible.style.removeProperty("stroke");
+            }
         }
-        group.querySelectorAll(".logicWireBendHandle").forEach((handle, index) => {
-            const point = route.handles[index];
-            if (!point)
-                return;
-            handle.setAttribute("x", String(point.x - 2.5));
-            handle.setAttribute("y", String(point.y - 2.5));
-        });
+        if (selectedWireIds.has(wire.id)) {
+            const handles = group.querySelectorAll(".logicWireBendHandle");
+            if (handles.length === route.handles.length) {
+                handles.forEach((handle, index) => {
+                    const point = route.handles[index];
+                    handle.setAttribute("x", String(point.x - 2.5));
+                    handle.setAttribute("y", String(point.y - 2.5));
+                });
+            }
+            else {
+                handles.forEach((h) => h.remove());
+                route.handles.forEach((point, index) => {
+                    group.appendChild(svgElement("rect", {
+                        x: point.x - 2.5,
+                        y: point.y - 2.5,
+                        width: 5,
+                        height: 5,
+                        rx: 0.75,
+                        class: "logicWireBendHandle",
+                        "data-wire-id": wire.id,
+                        "data-wire-bend-index": index,
+                    }));
+                });
+            }
+        }
     }
-    function updateDraggedComponentsDom(ids) {
+    function updateDraggedComponentsDom(ids, suppressTouchDots = false) {
+        perfMeasure("updateDraggedComponentsDom (перетягування)", () => updateDraggedComponentsDomImpl(ids, suppressTouchDots));
+    }
+    function updateDraggedComponentsDomImpl(ids, suppressTouchDots = false) {
         const moved = new Set(ids);
+        const movedComps = [];
+        const dom = getSvgDomCache();
         for (const id of moved) {
-            const component = currentCircuit().components.find((item) => item.id === id);
-            const group = Array.from(svg.querySelectorAll(".logicComponent"))
-                .find((item) => item.dataset.componentId === id);
+            const component = findComponentFast(id);
+            const group = dom.compGroupsById.get(id);
+            if (component)
+                movedComps.push(component);
             if (component && group) {
                 const size = getComponentSize(component, project);
                 group.setAttribute("transform", `translate(${component.x} ${component.y}) rotate(${component.rotation ?? 0} ${size.width / 2} ${size.height / 2})`);
             }
         }
-        for (const wire of currentCircuit().wires) {
-            if (moved.has(wire.from.componentId) || moved.has(wire.to.componentId))
-                updateWireDom(wire);
+        syncTouchIndicatorDots(!suppressTouchDots && moved.size <= 8 && movedComps.length ? computeComponentTouchPoints(movedComps, moved) : []);
+        const circuit = currentCircuit();
+        if (dragState) {
+            for (const wo of dragState.wireOrigins) {
+                const wire = dragState.wiresById.get(wo.wireId);
+                if (wire)
+                    updateWireDom(wire);
+            }
+        }
+        else {
+            for (const wire of circuit.wires) {
+                if (moved.has(wire.from.componentId) || moved.has(wire.to.componentId)) {
+                    updateWireDom(wire);
+                }
+            }
         }
         if (showDcNodeVoltages) {
             svg.querySelectorAll(".logicNodeVoltageTag").forEach((tag) => {
@@ -6999,67 +9286,156 @@ export function createLogicEditor(options) {
             });
         }
     }
-    function updateHoveredPinFromPoint(clientX, clientY) {
-        const node = document.elementFromPoint(clientX, clientY)?.closest("[data-pin]");
+    function updateHoveredPinFromPoint(clientX, clientY, eventTarget) {
+        const directPin = eventTarget?.closest("[data-pin]") ?? null;
+        const node = directPin ?? document.elementFromPoint(clientX, clientY)?.closest("[data-pin]");
         let next = node?.dataset.componentId && node.dataset.pin
             ? { componentId: String(node.dataset.componentId), pinId: String(node.dataset.pin) }
             : null;
-        if (!next && pendingWire && wireCursor) {
+        if (!next && wireCursor && (pendingWire || tool === "select" || tool === "wire")) {
             const world = screenToWorld(clientX, clientY);
-            const snapRadius = 18;
+            const snapRadius = pendingWire ? 16 : tool === "wire" ? 8 : 4.5;
+            let bestDistSq = snapRadius * snapRadius;
             for (const component of currentCircuit().components) {
+                if (component.kind !== "CUSTOM" &&
+                    (world.x < component.x - 80 || world.x > component.x + 280 || world.y < component.y - 80 || world.y > component.y + 280)) {
+                    continue;
+                }
                 const pins = getComponentPins(component, project);
                 for (const pin of pins) {
-                    if (sameEndpoint(pendingWire, { componentId: component.id, pinId: pin.id }))
+                    if (pendingWire && sameEndpoint(pendingWire, { componentId: component.id, pinId: pin.id }))
                         continue;
-                    if (!isValidWireTarget(component, pin.id))
+                    if (pendingWire && !isValidWireTarget(component, pin.id))
                         continue;
                     const pos = getPinPosition(component, pin.id, project);
                     const dx = pos.x - world.x;
                     const dy = pos.y - world.y;
-                    if (dx * dx + dy * dy <= snapRadius * snapRadius) {
+                    const dSq = dx * dx + dy * dy;
+                    if (dSq <= bestDistSq) {
+                        bestDistSq = dSq;
                         next = { componentId: component.id, pinId: pin.id };
-                        break;
                     }
                 }
-                if (next)
-                    break;
             }
         }
         if (next?.componentId === hoveredPin?.componentId && next?.pinId === hoveredPin?.pinId)
             return;
         clearHoveredPin();
-        if (!next)
+        if (!next) {
+            if (!pendingWire && !isComponentTool(tool) && !dragState) {
+                syncTouchIndicatorDots([]);
+            }
             return;
+        }
         hoveredPin = next;
         const component = currentCircuit().components.find((item) => item.id === next.componentId);
         const pinCircle = Array.from(svg.querySelectorAll(".logicPin")).find((circle) => circle.dataset.componentId === next.componentId && circle.dataset.pin === next.pinId) ?? null;
-        if (component && pinCircle)
-            pinCircle.classList.add(isValidWireTarget(component, next.pinId) ? "wire-target" : "wire-target-invalid");
+        if (component && pinCircle) {
+            const valid = isValidWireTarget(component, next.pinId);
+            pinCircle.classList.add(valid ? "wire-target" : "wire-target-invalid");
+            if (!valid) {
+                const symScale = getCircuitSymbolScale(project, currentCircuitId);
+                const pinScale = symScale < 1 ? Math.max(0.75, symScale) : 1;
+                pinCircle.setAttribute("r", String(Number((3.4 * pinScale).toFixed(2))));
+            }
+        }
+        if (component && !pendingWire && !isComponentTool(tool) && !dragState) {
+            syncTouchIndicatorDots([getPinPosition(component, next.pinId, project)]);
+        }
     }
     function clearHoveredPin() {
         hoveredPin = null;
         svg.querySelectorAll(".logicPin.wire-target, .logicPin.wire-target-invalid").forEach((node) => {
             node.classList.remove("wire-target", "wire-target-invalid");
+            const isActive = Boolean(pendingWire &&
+                node.dataset.componentId === pendingWire.componentId &&
+                node.dataset.pin === pendingWire.pinId);
+            if (!isActive && !node.classList.contains("net-highlighted")) {
+                node.setAttribute("r", "0");
+            }
         });
     }
     function updateMarqueeRect() {
-        if (!marqueeState || !marqueeRect)
+        if (!marqueeState)
             return;
+        if (!marqueeRect || !marqueeRect.isConnected) {
+            marqueeRect = svgElement("rect", { class: "logicMarquee" });
+            svg.appendChild(marqueeRect);
+        }
         const bounds = normalizedRect(marqueeState.start, marqueeState.current);
         marqueeRect.setAttribute("x", String(bounds.x));
         marqueeRect.setAttribute("y", String(bounds.y));
         marqueeRect.setAttribute("width", String(bounds.width));
         marqueeRect.setAttribute("height", String(bounds.height));
     }
+    function getComponentWorldBodyBounds(component) {
+        const size = getComponentSize(component, project);
+        const hb = componentHitboxBounds(component, size);
+        const rot = ((component.rotation ?? 0) % 360 + 360) % 360;
+        const cx = size.width / 2;
+        const cy = size.height / 2;
+        const corners = [
+            { x: hb.x, y: hb.y },
+            { x: hb.x + hb.width, y: hb.y },
+            { x: hb.x + hb.width, y: hb.y + hb.height },
+            { x: hb.x, y: hb.y + hb.height },
+        ].map((pt) => {
+            const dx = pt.x - cx;
+            const dy = pt.y - cy;
+            if (rot === 90)
+                return { x: component.x + cx - dy, y: component.y + cy + dx };
+            if (rot === 180)
+                return { x: component.x + cx - dx, y: component.y + cy - dy };
+            if (rot === 270)
+                return { x: component.x + cx + dy, y: component.y + cy - dx };
+            return { x: component.x + pt.x, y: component.y + pt.y };
+        });
+        const minX = Math.min(...corners.map((c) => c.x));
+        const maxX = Math.max(...corners.map((c) => c.x));
+        const minY = Math.min(...corners.map((c) => c.y));
+        const maxY = Math.max(...corners.map((c) => c.y));
+        return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+    }
     function finishMarqueeSelection() {
         if (!marqueeState)
             return;
         const bounds = normalizedRect(marqueeState.start, marqueeState.current);
-        for (const component of currentCircuit().components) {
-            const componentBounds = getComponentBounds(component, project);
-            if (rectanglesIntersect(bounds, componentBounds)) {
+        const circuit = currentCircuit();
+        for (const component of circuit.components) {
+            const bodyBounds = getComponentWorldBodyBounds(component);
+            if (rectanglesIntersect(bounds, bodyBounds)) {
                 selectedIds.add(component.id);
+            }
+        }
+        for (const wire of circuit.wires) {
+            if (wire.mode === "air")
+                continue;
+            const fPos = resolveWireEndpointPosition(circuit, wire.from);
+            const tPos = resolveWireEndpointPosition(circuit, wire.to);
+            if (!fPos || !tPos)
+                continue;
+            const fc = circuit.components.find((c) => c.id === wire.from.componentId);
+            const tc = circuit.components.find((c) => c.id === wire.to.componentId);
+            const handles = Array.isArray(wire.bendPoints) && wire.bendPoints.length
+                ? wire.bendPoints.filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y))
+                : fc && tc
+                    ? routeWireComponentEndpoints(fc, wire.from.pinId, tc, wire.to.pinId, wire.id)
+                    : defaultWireBendPoints(fPos, tPos, effectiveWireGrid());
+            const pts = orthogonalRoutePoints(fPos, handles, tPos);
+            for (let i = 1; i < pts.length; i += 1) {
+                const a = pts[i - 1];
+                const b = pts[i];
+                const isHoriz = Math.abs(a.y - b.y) <= 1;
+                const isVert = Math.abs(a.x - b.x) <= 1;
+                const hits = isHoriz
+                    ? a.y >= bounds.y && a.y <= bounds.y + bounds.height && Math.max(Math.min(a.x, b.x), bounds.x) <= Math.min(Math.max(a.x, b.x), bounds.x + bounds.width)
+                    : isVert
+                        ? a.x >= bounds.x && a.x <= bounds.x + bounds.width && Math.max(Math.min(a.y, b.y), bounds.y) <= Math.min(Math.max(a.y, b.y), bounds.y + bounds.height)
+                        : false;
+                if (hits) {
+                    selectedWireIds.add(wire.id);
+                    break;
+                }
             }
         }
         syncPrimarySelection();
@@ -7090,7 +9466,9 @@ export function createLogicEditor(options) {
             const otherComponent = currentCircuit().components.find((item) => item.id === other.componentId);
             addAction(`${tr("Видалити", "Remove")} ${link.netName || "NET"} → ${otherComponent?.label ?? other.componentId}.${other.pinId}`, () => {
                 snapshot();
+                const prevMembership = captureNetWireMembership(currentCircuit());
                 currentCircuit().wires = currentCircuit().wires.filter((wire) => wire.id !== link.id);
+                stabilizeCircuitNetWireColors(currentCircuit(), prevMembership);
                 persistProject();
                 renderAll();
             });
@@ -7396,26 +9774,26 @@ export function createLogicEditor(options) {
             onMutate: (needSnap, structural) => {
                 if (needSnap)
                     snapshot();
-                const live = currentCircuit().components.find((c) => c.id === component.id) ?? component;
+                const live = findComponentFast(component.id) ?? component;
                 if (structural)
                     removeInvalidWires(live);
                 if (isAnalogKind(live.kind))
                     resetAnalogHistory(live);
                 persistProject();
-                renderAll();
+                refreshComponentsInPlace([live], structural);
             },
             onRotate: (comp, rotation) => {
                 snapshot();
                 const circuit = currentCircuit();
-                const live = circuit.components.find((c) => c.id === comp.id) ?? comp;
+                const live = findComponentFast(comp.id) ?? comp;
                 const autoDefaultWires = [];
                 for (const wire of circuit.wires) {
                     if (wire.mode === "air")
                         continue;
                     if (wire.from.componentId !== live.id && wire.to.componentId !== live.id)
                         continue;
-                    const fromComp = circuit.components.find((item) => item.id === wire.from.componentId);
-                    const toComp = circuit.components.find((item) => item.id === wire.to.componentId);
+                    const fromComp = findComponentFast(wire.from.componentId);
+                    const toComp = findComponentFast(wire.to.componentId);
                     if (!fromComp || !toComp)
                         continue;
                     if (checkWireIsAutoDefault(wire, fromComp, toComp)) {
@@ -7423,15 +9801,16 @@ export function createLogicEditor(options) {
                     }
                 }
                 live.rotation = rotation;
+                wireStructureVersion += 1;
                 for (const wire of autoDefaultWires) {
-                    const fromComp = circuit.components.find((item) => item.id === wire.from.componentId);
-                    const toComp = circuit.components.find((item) => item.id === wire.to.componentId);
+                    const fromComp = findComponentFast(wire.from.componentId);
+                    const toComp = findComponentFast(wire.to.componentId);
                     if (!fromComp || !toComp)
                         continue;
-                    wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId);
+                    wire.bendPoints = routeWireComponentEndpoints(fromComp, wire.from.pinId, toComp, wire.to.pinId, wire.id);
                 }
                 persistProject();
-                renderAll();
+                refreshComponentsInPlace([live], true);
             },
             onDuplicate: () => {
                 selectComponent(component.id, false);
@@ -7511,7 +9890,7 @@ export function createLogicEditor(options) {
             if (isAnalogKind(live.kind))
                 resetAnalogHistory(live);
             persistProject();
-            renderAll();
+            refreshComponentsInPlace([live], structural);
         };
         if (component.kind === "A_FUNCTION_GEN") {
             openFunctionGeneratorPanel(winMgr, component, {
@@ -7614,9 +9993,12 @@ export function createLogicEditor(options) {
                         comp.props.startFreqHz = comp.props.fStartHz;
                     if (comp.props.fStopHz !== undefined)
                         comp.props.stopFreqHz = comp.props.fStopHz;
+                    persistProject();
+                    refreshComponentsInPlace([comp], false);
                 }
-                persistProject();
-                renderAll();
+                else {
+                    persistProject();
+                }
             },
         });
     }
@@ -7743,7 +10125,23 @@ export function createLogicEditor(options) {
             Object.assign(temp.props, props);
             const pins = getComponentPins(temp);
             const pad = 16;
-            const paths = analog.paths.map((d) => `<path d="${escapeHtml(d)}"/>`).join("");
+            const spec = resolveStatefulAnalogSymbol(kind, temp.props, {}, 0);
+            const pathParts = [];
+            for (const d of analog.paths) {
+                if (spec?.skipPaths.has(d))
+                    continue;
+                pathParts.push(`<path d="${escapeHtml(d)}"/>`);
+            }
+            if (spec?.prefixPath) {
+                pathParts.push(`<path d="${escapeHtml(spec.prefixPath)}"/>`);
+            }
+            if (spec?.bladePath) {
+                pathParts.push(`<path d="${escapeHtml(spec.bladePath)}"/>`);
+            }
+            if (spec?.linkagePath) {
+                pathParts.push(`<path d="${escapeHtml(spec.linkagePath)}" class="logicAnalogLinkage" stroke-dasharray="3 2.5"/>`);
+            }
+            const paths = pathParts.join("");
             const crosses = pins
                 .map((pin) => {
                 const pt = getPinLocalPosition(temp, pin.id);
@@ -7812,7 +10210,7 @@ export function createLogicEditor(options) {
                 groupLabelSpan.textContent = tr("Група:", "Group:");
             for (const opt of Array.from(groupField.select.options)) {
                 opt.textContent = opt.value === ALL_GROUPS
-                    ? tr("<Усі групи>", "<All groups>")
+                    ? tr("Усі групи", "All groups")
                     : translateGroupLabel(opt.value);
             }
         };
@@ -7923,9 +10321,9 @@ export function createLogicEditor(options) {
             sub.append(subHead, subBody, subFoot);
             dialogLayer.appendChild(sub);
         };
-        // Column 4: Vertical Action Stack (OK, Close, Search..., Detail report, View model, Help)
+        // Column 4: Vertical Action Stack (Place, Close, Search..., Detail report, View model, Help)
         const actions = div("logicComponentBrowserActions");
-        const okButton = textButton(tr("ОК", "OK"), "logicPrimaryButton");
+        const okButton = textButton(tr("Розмістити", "Place"), "logicPrimaryButton");
         const closeBrowserButton = textButton(tr("Закрити", "Close"), "logicSecondaryButton");
         const searchButton = textButton(tr("Пошук…", "Search..."), "logicSecondaryButton");
         const detailButton = textButton(tr("Детально", "Detail report"), "logicSecondaryButton");
@@ -7982,7 +10380,7 @@ export function createLogicEditor(options) {
                 showPickerOverlayInfo(`Virtual Model — ${selectedKind}`, `* Database: ${dbField.select.value}\n* Model ID: STD / VIRTUAL_${String(selectedKind).replace(/^A_/, "")}\n.SUBCKT VIRTUAL_${String(selectedKind).replace(/^A_/, "")}\n${defaults}\n.ENDS`);
             }
         });
-        helpBrowserButton.addEventListener("click", () => showPickerOverlayInfo(tr("Довідка — Вибір компонента", "Help — Select a Component"), tr("• База / Група / Сімейство: виберіть групу та сімейство елементів.\n• Компонент: виберіть стандартний номінал (10kΩ, 100nF, 2.0n) або реальну модель (1N4148, 2N2222A, LM358, 74HC00), або введіть запит українською чи англійською мовою.\n• Праворуч відображається умовне позначення з червоними маркерами виводів (×), поле номіналу/варіанта, тип компонента, допуск (%) і SPICE-модель.\n• Подвійний клік по рядку або кнопка ОК (Enter) переходить до розміщення компонента на схемі.", "• Database / Group / Family: choose a component group and family.\n• Component: select a standard value (10kΩ, 100nF, 2.0n) or real model (1N4148, 2N2222A, LM358, 74HC00), or type a search query in English or Ukrainian.\n• The right pane shows the schematic symbol with pin markers (×), value/variant editor, component type, tolerance (%), and SPICE model.\n• Double-click a row or press OK (Enter) to place the component on the sheet.")));
+        helpBrowserButton.addEventListener("click", () => showPickerOverlayInfo(tr("Довідка — Вибір компонента", "Help — Select a Component"), tr("• База / Група / Сімейство: виберіть групу та сімейство елементів.\n• Компонент: виберіть стандартний номінал (10kΩ, 100nF, 2.0n) або реальну модель (1N4148, 2N2222A, LM358, 74HC00), або введіть запит українською чи англійською мовою.\n• Праворуч відображається умовне позначення з червоними маркерами виводів (×), поле номіналу/варіанта, тип компонента, допуск (%) і SPICE-модель.\n• Подвійний клік по рядку або кнопка «Розмістити» (Enter) переходить у режим розміщення компонента на схемі.", "• Database / Group / Family: choose a component group and family.\n• Component: select a standard value (10kΩ, 100nF, 2.0n) or real model (1N4148, 2N2222A, LM358, 74HC00), or type a search query in English or Ukrainian.\n• The right pane shows the schematic symbol with pin markers (×), value/variant editor, component type, tolerance (%), and SPICE model.\n• Double-click a row or press Place (Enter) to enter component placement mode on the sheet.")));
         actions.append(okButton, closeBrowserButton, searchButton, detailButton, modelButton, helpBrowserButton);
         center.append(filters, listWrap, details, actions);
         const browserStatus = div("logicComponentBrowserStatus");
@@ -7992,13 +10390,13 @@ export function createLogicEditor(options) {
                 return "LAB_INSTRUMENTS";
             if (item.category.startsWith("Цифрові:"))
                 return item.category.replace("Цифрові:", "").trim().toUpperCase().replace(/\s+/g, "_");
+            const kind = item.kind;
+            if (kind === "A_DAC_8BIT" || kind === "A_ADC_8BIT")
+                return "DATA_CONVERTERS";
             if (item.category === "ADuC841")
                 return "ADuC841";
             if (item.category === "Вимірювальні прилади")
                 return "INSTRUMENTS";
-            const kind = item.kind;
-            if (kind === "A_DAC_8BIT" || kind === "A_ADC_8BIT")
-                return "DATA_CONVERTERS";
             if (["A_RESISTOR", "A_NTC", "A_PTC", "A_LDR", "A_VARISTOR", "A_FUSE"].includes(kind))
                 return "RESISTOR";
             if (kind === "A_RESISTOR_ARRAY4")
@@ -8280,7 +10678,7 @@ export function createLogicEditor(options) {
                 row.type = "button";
                 row.className = `logicComponentBrowserFamilyRow${family === selectedFamily ? " selected" : ""}`;
                 const dispFamily = family === "Усі"
-                    ? tr("<Усі сімейства>", "<All families>")
+                    ? tr("Усі сімейства", "All families")
                     : translateFamilyLabel(family);
                 if (family === "Усі") {
                     row.innerHTML = `<span class="logicComponentBrowserFamilyIcon badge-all">All</span><span>${escapeHtml(dispFamily)}</span>`;
@@ -8321,7 +10719,7 @@ export function createLogicEditor(options) {
                     for (const cnt of [2, 3, 4, 5, 6, 7, 8]) {
                         const opt = document.createElement("option");
                         opt.value = String(cnt);
-                        opt.textContent = `${cnt} ${tr("входи", "inputs")}`;
+                        opt.textContent = `${cnt} ${tr(cnt <= 4 ? "входи" : "входів", "inputs")}`;
                         inSelect.appendChild(opt);
                     }
                     inSelect.value = String(presetProps.inputCount ?? 2);
@@ -8366,7 +10764,8 @@ export function createLogicEditor(options) {
                     const nomLabel = document.createElement("label");
                     nomLabel.className = "logicComponentBrowserValueField";
                     const nomCaption = document.createElement("span");
-                    nomCaption.textContent = `${tr("Номінал", "Value")} (${primaryControl.label}):`;
+                    const cleanUnit = cleanEngineeringLabel(unit);
+                    nomCaption.textContent = tr(`Номінал (${primaryControl.label}):`, `Value${cleanUnit ? ` (${cleanUnit})` : ""}:`);
                     const nomInput = document.createElement("input");
                     nomInput.type = "text";
                     nomInput.value = cleanEngineeringLabel(formatEngineering(defaultNum, unit));
@@ -8478,10 +10877,13 @@ export function createLogicEditor(options) {
                         : kind === "A_RESISTOR"
                             ? "RESISTANCE"
                             : String(kind).replace(/^A_/, "");
-                const virtText = presetProps.model ? `TI / ${String(presetProps.model)}` : `STD / VIRTUAL_${virtSuffix}`;
+                const virtText = presetProps.model
+                    ? `TI / ${String(presetProps.model)}`
+                    : tr("Віртуальна ідеальна модель", "Ideal virtual model");
                 const vRow = document.createElement("button");
                 vRow.type = "button";
                 vRow.className = "msPickerListRow selected";
+                vRow.dataset.modelId = presetProps.model ? String(presetProps.model) : `VIRTUAL_${virtSuffix}`;
                 vRow.textContent = virtText;
                 modelListBox.appendChild(vRow);
             }
@@ -8536,7 +10938,15 @@ export function createLogicEditor(options) {
                 const titleEn = translateComponentTitle(item.kind, item.title, "en");
                 const descUk = translateComponentDescription(item.kind, item.description, "uk");
                 const descEn = translateComponentDescription(item.kind, item.description, "en");
-                const haystack = `${titleUk} ${titleEn} ${descUk} ${descEn} ${getBilingualSearchTerms(item.kind)} ${item.title} ${item.description} ${item.kind} ${item.category} ${familyForItem(item)} ${groupForItem(item)} ${modelText}`.toLowerCase();
+                const famKey = familyForItem(item);
+                const famUk = translateFamilyLabel(famKey, "uk");
+                const famEn = translateFamilyLabel(famKey, "en");
+                const virtTokens = Object.values(VIRTUAL_FAMILY_PARTS)
+                    .flat()
+                    .filter((vp) => vp.kind === item.kind)
+                    .map((vp) => vp.label)
+                    .join(" ");
+                const haystack = `${titleUk} ${titleEn} ${descUk} ${descEn} ${getBilingualSearchTerms(item.kind)} ${item.title} ${item.description} ${item.kind} ${item.category} ${famKey} ${famUk} ${famEn} ${virtTokens} ${groupForItem(item)} ${modelText}`.toLowerCase();
                 return haystack.includes(normalized);
             });
             const baseEntries = matchingItems.map((item) => ({
@@ -8552,7 +10962,7 @@ export function createLogicEditor(options) {
                     if (found) {
                         entries.push({
                             item: found.item,
-                            label: `${translateComponentTitle(found.item.kind, found.item.title)} (${vp.label})`,
+                            label: translateComponentTitle(found.item.kind, found.item.title),
                             description: found.description,
                             props: {},
                         });
@@ -8643,8 +11053,8 @@ export function createLogicEditor(options) {
                     }
                     entries.push({
                         item: libItem,
-                        label: `${ic.partNumber} — ${ic.description}`,
-                        description: ic.description,
+                        label: tr(`${ic.partNumber} — ${ic.description}`, ic.title),
+                        description: tr(ic.description, `${ic.title} (${ic.package})`),
                         props: { ...ic.props, model: ic.partNumber },
                     });
                 }
@@ -8729,7 +11139,7 @@ export function createLogicEditor(options) {
                 dlgHeading.textContent = tr("Вибір компонента", "Select a Component");
             const footerPrimary = dialogLayer.querySelector(".logicDialogFooter .logicPrimaryButton");
             if (footerPrimary)
-                footerPrimary.textContent = tr("ОК", "OK");
+                footerPrimary.textContent = tr("Розмістити", "Place");
             syncDbOptionsText();
             syncGroupOptionsText();
             familyCaption.textContent = tr("Сімейство:", "Family:");
@@ -8737,7 +11147,7 @@ export function createLogicEditor(options) {
             filterResetBtn.title = tr("Скинути фільтр / пошук", "Reset filter / search");
             symbolCaption.textContent = tr("Умовне позначення (ДСТУ / IEEE)", "Symbol (IEEE / ANSI)");
             typeSelect.title = tr("Варіант / колір або підтип компонента", "Variant / color or component subtype");
-            okButton.textContent = tr("ОК", "OK");
+            okButton.textContent = tr("Розмістити", "Place");
             closeBrowserButton.textContent = tr("Закрити", "Close");
             searchButton.textContent = tr("Пошук…", "Search...");
             detailButton.textContent = tr("Детально", "Detail report");
@@ -8750,7 +11160,7 @@ export function createLogicEditor(options) {
         };
         refreshFamilies();
         renderList();
-        showCustomDialog(tr("Вибір компонента", "Select a Component"), browser, tr("ОК", "OK"), placeSelected, false, true);
+        showCustomDialog(tr("Вибір компонента", "Select a Component"), browser, tr("Розмістити", "Place"), placeSelected, false, true);
         activeBrowserRefreshLang = refreshBrowserLanguage;
         window.setTimeout(() => searchInput.focus(), 0);
     }
@@ -8853,14 +11263,22 @@ export function createLogicEditor(options) {
             });
             dropdown.appendChild(button);
         }
-        const rect = anchor.getBoundingClientRect();
-        dropdown.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - 260))}px`;
-        dropdown.style.top = `${rect.bottom + 2}px`;
         dropdown.classList.remove("hidden");
+        const rect = anchor.getBoundingClientRect();
+        const menuW = Math.max(230, dropdown.offsetWidth || 260);
+        const menuH = dropdown.offsetHeight || 220;
+        const preferredLeft = rect.left + menuW > window.innerWidth - 6 ? rect.right - menuW : rect.left;
+        dropdown.style.left = `${Math.max(6, Math.min(preferredLeft, window.innerWidth - menuW - 6))}px`;
+        const preferredTop = rect.bottom + 2 + menuH <= window.innerHeight - 6
+            ? rect.bottom + 2
+            : Math.max(6, rect.top - menuH - 2);
+        dropdown.style.top = `${preferredTop}px`;
     }
     function closeDropdown() {
         dropdown.classList.add("hidden");
         dropdown.classList.remove("logicComponentCategoryMenu", "logicPinContextMenu");
+        moreToolsBtn.setAttribute("aria-expanded", "false");
+        moreToolsBtn.classList.remove("active");
         document.querySelectorAll(".logicCategoryToolbarButton.menu-open").forEach((button) => {
             button.classList.remove("menu-open");
         });
@@ -9210,8 +11628,24 @@ function componentPreviewSvg(kind, props = {}) {
         return `<svg viewBox="0 0 42 30" focusable="false" aria-hidden="true"><path d="M0 15h7M21 25v5"/><rect x="7" y="4" width="31" height="21" rx="3"/><text x="22.5" y="18" style="font-size:8px;font-weight:800">ADC</text></svg>`;
     const analog = getAnalogDefinition(kind);
     if (analog) {
-        const paths = analog.paths.map((d) => `<path d="${escapeHtml(d)}"/>`).join("");
-        return `<svg viewBox="0 0 ${analog.width} ${analog.height}" focusable="false" aria-hidden="true" preserveAspectRatio="xMidYMid meet"><g>${paths}</g></svg>`;
+        const previewProps = { ...analog.defaultParameters, ...(props ?? {}) };
+        const spec = resolveStatefulAnalogSymbol(kind, previewProps, {}, 0);
+        const pathParts = [];
+        for (const d of analog.paths) {
+            if (spec?.skipPaths.has(d))
+                continue;
+            pathParts.push(`<path d="${escapeHtml(d)}"/>`);
+        }
+        if (spec?.prefixPath) {
+            pathParts.push(`<path d="${escapeHtml(spec.prefixPath)}"/>`);
+        }
+        if (spec?.bladePath) {
+            pathParts.push(`<path d="${escapeHtml(spec.bladePath)}"/>`);
+        }
+        if (spec?.linkagePath) {
+            pathParts.push(`<path d="${escapeHtml(spec.linkagePath)}" class="logicAnalogLinkage" stroke-dasharray="3 2.5"/>`);
+        }
+        return `<svg viewBox="0 0 ${analog.width} ${analog.height}" focusable="false" aria-hidden="true" preserveAspectRatio="xMidYMid meet"><g>${pathParts.join("")}</g></svg>`;
     }
     const common = `viewBox="0 0 42 26" focusable="false" aria-hidden="true"`;
     const bubble = `<circle cx="36" cy="13" r="2.5"/>`;
@@ -9240,7 +11674,7 @@ function componentPreviewSvg(kind, props = {}) {
     if (kind === "RGB_LED_DIGITAL")
         return `<svg ${common}><circle cx="18" cy="12" r="7" style="fill:#ff3434;stroke:none;opacity:.75"/><circle cx="24" cy="12" r="7" style="fill:#32d35a;stroke:none;opacity:.75"/><circle cx="21" cy="16" r="7" style="fill:#2f7dff;stroke:none;opacity:.75"/><circle cx="21" cy="13" r="10" style="fill:none;stroke:#4b5560"/></svg>`;
     const label = { MUX4: "MUX", DECODER2TO4: "DEC", FULL_ADDER: "Σ", DFF: "D", COUNTER4: "CTR", DIP4: "DIP" }[kind] ?? symbolForKind(kind);
-    return `<svg ${common}><rect x="6" y="3" width="30" height="20" rx="2"/><text x="21" y="17">${escapeHtml(label)}</text><path d="M1 8h5M1 18h5M36 13h5"/></svg>`;
+    return `<svg ${common}><rect x="6" y="3" width="30" height="20" rx="2"/><text x="21" y="16.5" style="font-size:${label.length >= 4 ? 7.5 : 9.5}px;font-weight:700;text-anchor:middle">${escapeHtml(label)}</text><path d="M1 8h5M1 18h5M36 13h5"/></svg>`;
 }
 function compactInstrumentValue(value, unit) {
     if (!Number.isFinite(value))

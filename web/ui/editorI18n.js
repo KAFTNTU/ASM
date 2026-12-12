@@ -1059,6 +1059,7 @@ const CATEGORY_TRANSLATIONS = {
     "Датчики": { uk: "Датчики", en: "Sensors & Transducers" },
     "Індикатори": { uk: "Індикатори", en: "Indicators & Displays" },
     "Вимірювальні прилади": { uk: "Вимірювальні прилади", en: "Measuring Instruments" },
+    "Лабораторні прилади": { uk: "Лабораторні прилади", en: "Laboratory Instruments" },
     "ADuC841": { uk: "Інтерфейси МК ADuC841", en: "ADuC841 MCU Interfaces" },
     "Цифрові: входи": { uk: "Цифрові: входи", en: "Digital: Inputs" },
     "Цифрові: логіка": { uk: "Цифрові: вентилі", en: "Digital: Logic Gates" },
@@ -1085,86 +1086,87 @@ const GROUP_TRANSLATIONS = {
     "ElectroMechanical": { uk: "Електромеханіка", en: "Electromechanical" },
 };
 const FAMILY_TRANSLATIONS = {
-    "Усі": { uk: "<Усі сімейства>", en: "<All families>" },
-    "<All families>": { uk: "<Усі сімейства>", en: "<All families>" },
-    "<Усі сімейства>": { uk: "<Усі сімейства>", en: "<All families>" },
-    "All": { uk: "<Усі сімейства>", en: "<All families>" },
+    "Усі": { uk: "Усі сімейства", en: "All families" },
+    "<All families>": { uk: "Усі сімейства", en: "All families" },
+    "<Усі сімейства>": { uk: "Усі сімейства", en: "All families" },
+    "All": { uk: "Усі сімейства", en: "All families" },
     // Virtual families
-    "BASIC_VIRTUAL": { uk: "ВІРТУАЛЬНІ_БАЗОВІ", en: "BASIC_VIRTUAL" },
-    "SOURCES_VIRTUAL": { uk: "ВІРТУАЛЬНІ_ДЖЕРЕЛА", en: "SOURCES_VIRTUAL" },
-    "ANALOG_VIRTUAL": { uk: "ВІРТУАЛЬНІ_АНАЛОГОВІ", en: "ANALOG_VIRTUAL" },
+    "BASIC_VIRTUAL": { uk: "Віртуальні базові", en: "Virtual basic" },
+    "SOURCES_VIRTUAL": { uk: "Віртуальні джерела", en: "Virtual sources" },
+    "ANALOG_VIRTUAL": { uk: "Віртуальні аналогові", en: "Virtual analog" },
     // Basic & passive families
-    "RESISTOR": { uk: "РЕЗИСТОРИ", en: "RESISTOR" },
-    "RPACK": { uk: "РЕЗИСТОРНІ_ЗБІРКИ", en: "RPACK" },
-    "POTENTIOMETER": { uk: "ПОТЕНЦІОМЕТРИ", en: "POTENTIOMETER" },
-    "VARIABLE_RESISTOR": { uk: "ЗМІННІ_РЕЗИСТОРИ", en: "VARIABLE_RESISTOR" },
-    "CAPACITOR": { uk: "КОНДЕНСАТОРИ", en: "CAPACITOR" },
-    "CAP_ELECTROLIT": { uk: "ЕЛЕКТРОЛІТИЧНІ", en: "CAP_ELECTROLYTIC" },
-    "VARIABLE_CAPACITOR": { uk: "ЗМІННІ_КОНДЕНСАТОРИ", en: "VARIABLE_CAPACITOR" },
-    "INDUCTOR": { uk: "ІНДУКТИВНОСТІ", en: "INDUCTOR" },
-    "VARIABLE_INDUCTOR": { uk: "ЗМІННІ_КОТУШКИ", en: "VARIABLE_INDUCTOR" },
-    "TRANSFORMER": { uk: "ТРАНСФОРМАТОРИ", en: "TRANSFORMER" },
-    "SWITCH": { uk: "КОМУТАЦІЯ", en: "SWITCH" },
-    "RELAY": { uk: "РЕЛЕ", en: "RELAY" },
+    "RESISTOR": { uk: "Резистори", en: "Resistors" },
+    "RPACK": { uk: "Резисторні збірки", en: "Resistor packs" },
+    "POTENTIOMETER": { uk: "Потенціометри", en: "Potentiometers" },
+    "VARIABLE_RESISTOR": { uk: "Змінні резистори", en: "Variable resistors" },
+    "CAPACITOR": { uk: "Конденсатори", en: "Capacitors" },
+    "CAP_ELECTROLIT": { uk: "Електролітичні конденсатори", en: "Electrolytic capacitors" },
+    "VARIABLE_CAPACITOR": { uk: "Змінні конденсатори", en: "Variable capacitors" },
+    "INDUCTOR": { uk: "Індуктивності", en: "Inductors" },
+    "VARIABLE_INDUCTOR": { uk: "Змінні котушки", en: "Variable inductors" },
+    "TRANSFORMER": { uk: "Трансформатори", en: "Transformers" },
+    "SWITCH": { uk: "Перемикачі та кнопки", en: "Switches" },
+    "RELAY": { uk: "Реле", en: "Relays" },
     // Sources
-    "POWER_SOURCES": { uk: "ДЖЕРЕЛА_ЖИВЛЕННЯ", en: "POWER_SOURCES" },
-    "CONTROLLED_SOURCES": { uk: "ЗАЛЕЖНІ_ДЖЕРЕЛА", en: "CONTROLLED_SOURCES" },
+    "POWER_SOURCES": { uk: "Джерела живлення", en: "Power sources" },
+    "CONTROLLED_SOURCES": { uk: "Керовані джерела", en: "Controlled sources" },
     // Diodes & opto
-    "DIODE": { uk: "ДІОДИ", en: "DIODE" },
-    "ZENER": { uk: "СТАБІЛІТРОНИ", en: "ZENER" },
-    "SCHOTTKY_DIODE": { uk: "ДІОДИ_ШОТТКІ", en: "SCHOTTKY_DIODE" },
-    "FWB": { uk: "ДІОДНІ_МОСТИ", en: "BRIDGE_RECTIFIER" },
-    "LED": { uk: "СВІТЛОДІОДИ", en: "LED" },
-    "PHOTODIODE": { uk: "ФОТОДІОДИ", en: "PHOTODIODE" },
-    "OPTOELECTRONICS": { uk: "ОПТОЕЛЕКТРОНІКА", en: "OPTOELECTRONICS" },
+    "DIODE": { uk: "Діоди", en: "Diodes" },
+    "ZENER": { uk: "Стабілітрони", en: "Zener diodes" },
+    "SCHOTTKY_DIODE": { uk: "Діоди Шотткі", en: "Schottky diodes" },
+    "FWB": { uk: "Діодні мости", en: "Bridge rectifiers" },
+    "LED": { uk: "Світлодіоди", en: "LEDs" },
+    "PHOTODIODE": { uk: "Фотодіоди", en: "Photodiodes" },
+    "OPTOELECTRONICS": { uk: "Оптоелектроніка", en: "Optoelectronics" },
     // Transistors
-    "BJT_NPN": { uk: "БІПОЛЯРНІ_NPN", en: "BJT_NPN" },
-    "BJT_PNP": { uk: "БІПОЛЯРНІ_PNP", en: "BJT_PNP" },
-    "DARLINGTON_NPN": { uk: "ДАРЛІНГТОН_NPN", en: "DARLINGTON_NPN" },
-    "DARLINGTON_PNP": { uk: "ДАРЛІНГТОН_PNP", en: "DARLINGTON_PNP" },
-    "MOS_ENH_N": { uk: "ПОЛЬОВІ_MOSFET", en: "MOS_ENH_N" },
-    "MOS_ENH_P": { uk: "ПОЛЬОВІ_PMOS", en: "MOS_ENH_P" },
-    "JFET_N": { uk: "ПОЛЬОВІ_JFET", en: "JFET_N" },
-    "JFET_P": { uk: "ПОЛЬОВІ_PJFET", en: "JFET_P" },
+    "BJT_NPN": { uk: "Біполярні NPN", en: "BJT NPN" },
+    "BJT_PNP": { uk: "Біполярні PNP", en: "BJT PNP" },
+    "DARLINGTON_NPN": { uk: "Дарлінгтон NPN", en: "Darlington NPN" },
+    "DARLINGTON_PNP": { uk: "Дарлінгтон PNP", en: "Darlington PNP" },
+    "MOS_ENH_N": { uk: "Польові N-MOSFET", en: "N-channel MOSFET" },
+    "MOS_ENH_P": { uk: "Польові P-MOSFET", en: "P-channel MOSFET" },
+    "JFET_N": { uk: "Польові N-JFET", en: "N-channel JFET" },
+    "JFET_P": { uk: "Польові P-JFET", en: "P-channel JFET" },
     // Analog ICs
-    "OPAMP": { uk: "ОПЕРАЦІЙНІ_ПІДСИЛЮВАЧІ", en: "OPAMP" },
-    "COMPARATOR": { uk: "КОМПАРАТОРИ", en: "COMPARATOR" },
-    "INST_AMP": { uk: "ІНСТРУМЕНТАЛЬНІ_ОП", en: "INST_AMP" },
-    "SCHMITT_TRIGGER": { uk: "ТРИГЕРИ_ШМІТТА", en: "SCHMITT_TRIGGER" },
-    "TIMER": { uk: "ТАЙМЕРИ", en: "TIMER" },
-    "ANALOG_SWITCH": { uk: "АНАЛОГОВІ_КЛЮЧІ", en: "ANALOG_SWITCH" },
+    "OPAMP": { uk: "Операційні підсилювачі", en: "Operational amplifiers" },
+    "COMPARATOR": { uk: "Компаратори", en: "Comparators" },
+    "INST_AMP": { uk: "Інструментальні підсилювачі", en: "Instrumentation amplifiers" },
+    "SCHMITT_TRIGGER": { uk: "Тригери Шмітта", en: "Schmitt triggers" },
+    "TIMER": { uk: "Таймери", en: "Timers" },
+    "ANALOG_SWITCH": { uk: "Аналогові ключі", en: "Analog switches" },
     // Digital & MCU
-    "74HC": { uk: "СЕРІЯ_74HC", en: "74HC" },
-    "74LS": { uk: "СЕРІЯ_74LS", en: "74LS" },
-    "CD4000": { uk: "СЕРІЯ_CD4000", en: "CD4000" },
-    "ВХОДИ": { uk: "ЦИФРОВІ_ВХОДИ", en: "DIGITAL_INPUTS" },
-    "ЛОГІКА": { uk: "ЛОГІЧНІ_ВЕНТИЛІ", en: "LOGIC_GATES" },
-    "БЛОКИ": { uk: "ЦИФРОВІ_ВУЗЛИ", en: "DIGITAL_BLOCKS" },
-    "ADuC841": { uk: "МК_ADuC841", en: "ADuC841_MCU" },
-    "DATA_CONVERTERS": { uk: "ЦАП_ТА_АЦП", en: "DATA_CONVERTERS" },
+    "74HC": { uk: "Серія 74HC", en: "74HC series" },
+    "74LS": { uk: "Серія 74LS", en: "74LS series" },
+    "CD4000": { uk: "Серія CD4000", en: "CD4000 series" },
+    "ВХОДИ": { uk: "Цифрові входи", en: "Digital inputs" },
+    "ЛОГІКА": { uk: "Логічні вентилі", en: "Logic gates" },
+    "БЛОКИ": { uk: "Цифрові вузли", en: "Digital blocks" },
+    "ADuC841": { uk: "Порти ADuC841", en: "ADuC841 MCU ports" },
+    "DATA_CONVERTERS": { uk: "ЦАП та АЦП", en: "Data converters (ADC/DAC)" },
     // Indicators & instruments
-    "INSTRUMENTS": { uk: "ВИМІРЮВАЛЬНІ_ПРИЛАДИ", en: "INSTRUMENTS" },
-    "BENCH_INSTRUMENTS": { uk: "СТЕНДОВІ_ПРИЛАДИ", en: "BENCH_INSTRUMENTS" },
-    "SEVEN_SEGMENT": { uk: "СЕМИСЕГМЕНТНІ", en: "SEVEN_SEGMENT" },
-    "LED_BAR": { uk: "СВІТЛОДІОДНІ_ШКАЛИ", en: "LED_BAR" },
-    "RGB": { uk: "RGB_ІНДИКАТОРИ", en: "RGB" },
-    "DUAL_LED": { uk: "ДВОКОЛІРНІ_LED", en: "DUAL_LED" },
+    "INSTRUMENTS": { uk: "Вимірювальні прилади", en: "Measuring instruments" },
+    "LAB_INSTRUMENTS": { uk: "Стендові прилади", en: "Bench instruments" },
+    "BENCH_INSTRUMENTS": { uk: "Стендові прилади", en: "Bench instruments" },
+    "SEVEN_SEGMENT": { uk: "Семисегментні індикатори", en: "Seven-segment displays" },
+    "LED_BAR": { uk: "Світлодіодні шкали", en: "LED bar displays" },
+    "RGB": { uk: "RGB-індикатори", en: "RGB indicators" },
+    "DUAL_LED": { uk: "Двоколірні світлодіоди", en: "Dual-color LEDs" },
     // Power & regulators
-    "SCR": { uk: "ТИРИСТОРИ_SCR", en: "SCR" },
-    "TRIAC": { uk: "СИМІСТОРИ_TRIAC", en: "TRIAC" },
-    "DIAC": { uk: "ДІНІСТОРИ_DIAC", en: "DIAC" },
-    "POWER_SEMICONDUCTOR": { uk: "СИЛОВІ_КЛЮЧІ", en: "POWER_SEMICONDUCTOR" },
-    "VOLTAGE_REGULATOR": { uk: "СТАБІЛІЗАТОРИ_НАПРУГИ", en: "VOLTAGE_REGULATOR" },
-    "VARIABLE_REGULATOR": { uk: "РЕГУЛЬОВАНІ_СТАБІЛІЗАТОРИ", en: "VARIABLE_REGULATOR" },
+    "SCR": { uk: "Тиристори (SCR)", en: "Thyristors (SCR)" },
+    "TRIAC": { uk: "Симістори (TRIAC)", en: "Triacs (TRIAC)" },
+    "DIAC": { uk: "Диністори (DIAC)", en: "Diacs (DIAC)" },
+    "POWER_SEMICONDUCTOR": { uk: "Силові ключі", en: "Power semiconductors" },
+    "VOLTAGE_REGULATOR": { uk: "Стабілізатори напруги", en: "Voltage regulators" },
+    "VARIABLE_REGULATOR": { uk: "Регульовані стабілізатори", en: "Variable regulators" },
     // Sensors & electromechanical
-    "TEMPERATURE": { uk: "ДАТЧИКИ_ТЕМПЕРАТУРИ", en: "TEMPERATURE" },
-    "MAGNETIC": { uk: "МАГНІТНІ_ДАТЧИКИ", en: "MAGNETIC" },
-    "SOUND_VIBRATION": { uk: "ЗВУК_ТА_ВІБРАЦІЯ", en: "SOUND_VIBRATION" },
-    "PRESSURE": { uk: "ДАТЧИКИ_ТИСКУ", en: "PRESSURE" },
-    "CURRENT": { uk: "ДАТЧИКИ_СТРУМУ", en: "CURRENT" },
-    "SENSORS": { uk: "ДАТЧИКИ", en: "SENSORS" },
-    "MOTOR": { uk: "ДВИГУНИ_ТА_ДРАЙВЕРИ", en: "MOTOR" },
-    "LOADS": { uk: "ВИКОНАВЧІ_НАВАНТАЖЕННЯ", en: "LOADS" },
+    "TEMPERATURE": { uk: "Датчики температури", en: "Temperature sensors" },
+    "MAGNETIC": { uk: "Магнітні датчики", en: "Magnetic sensors" },
+    "SOUND_VIBRATION": { uk: "Звук і вібрація", en: "Sound & vibration" },
+    "PRESSURE": { uk: "Датчики тиску", en: "Pressure sensors" },
+    "CURRENT": { uk: "Датчики струму", en: "Current sensors" },
+    "SENSORS": { uk: "Датчики", en: "Sensors" },
+    "MOTOR": { uk: "Двигуни та драйвери", en: "Motors & drivers" },
+    "LOADS": { uk: "Виконавчі навантаження", en: "Actuators & loads" },
 };
 export function translateComponentTitle(kind, fallbackUk, lang) {
     const active = lang ?? getEditorLang();
@@ -1209,6 +1211,26 @@ export function translateGroupLabel(group, lang) {
     }
     return trimmed;
 }
+const PRESERVED_ACRONYMS = new Set([
+    "IC", "LED", "NPN", "PNP", "MOSFET", "JFET", "SCR", "TRIAC", "DIAC",
+    "PWM", "RGB", "TTL", "CMOS", "ADC", "DAC", "MCU", "DC", "AC", "RC", "LC",
+]);
+function humanizeTechnicalIdentifier(raw) {
+    const cleaned = raw.replace(/^<|>$/g, "").replace(/_/g, " ").replace(/\s+/g, " ").trim();
+    if (!cleaned)
+        return raw;
+    const words = cleaned.split(" ");
+    return words
+        .map((word, idx) => {
+        const upper = word.toUpperCase();
+        if (PRESERVED_ACRONYMS.has(upper) || /^[0-9A-Z]*\d+[0-9A-Z]*$/i.test(word)) {
+            return upper;
+        }
+        const lower = word.toLowerCase();
+        return idx === 0 ? lower.charAt(0).toUpperCase() + lower.slice(1) : lower;
+    })
+        .join(" ");
+}
 export function translateFamilyLabel(family, lang) {
     const active = lang ?? getEditorLang();
     const trimmed = (family ?? "").trim();
@@ -1217,7 +1239,10 @@ export function translateFamilyLabel(family, lang) {
         return active === "en" ? mapped.en : mapped.uk;
     }
     if (trimmed.endsWith("_INSTRUMENTS")) {
-        return active === "en" ? "BENCH_INSTRUMENTS" : "СТЕНДОВІ_ПРИЛАДИ";
+        return active === "en" ? "Bench instruments" : "Стендові прилади";
+    }
+    if (trimmed.includes("_") || (trimmed.length > 2 && trimmed === trimmed.toUpperCase() && !PRESERVED_ACRONYMS.has(trimmed))) {
+        return humanizeTechnicalIdentifier(trimmed);
     }
     return trimmed;
 }
@@ -1248,12 +1273,12 @@ export function formatThemeLabel(theme, lang) {
     const active = lang ?? getEditorLang();
     switch (theme) {
         case "light":
-            return active === "en" ? "Classic Light" : "Класична світла";
+            return active === "en" ? "Light" : "Світла";
         case "paper":
-            return active === "en" ? "Drafting Vellum" : "Креслярський папір";
+            return active === "en" ? "Warm" : "Кремова";
         case "dark":
-            return active === "en" ? "Dark CAD" : "Темна інженерна";
+            return active === "en" ? "Dark" : "Темна";
         default:
-            return active === "en" ? "Classic Light" : "Класична світла";
+            return active === "en" ? "Light" : "Світла";
     }
 }

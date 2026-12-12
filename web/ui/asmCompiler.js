@@ -2087,6 +2087,11 @@ function parseOperand(operand, labels, equ, hint = "any", currentAddress = 0) {
             return parseOperand(resolvedAlias, labels, equ, hint, currentAddress);
         }
     }
+    // A user label used as a jump/call target wins over a same-named built-in bit
+    // or SFR symbol (e.g. a C function `f1` vs the PSW flag F1).
+    if (hint === "address" && labels.has(lower)) {
+        return { type: "addr", value: labels.get(lower) ?? 0 };
+    }
     if (lower in ADUC841_BITS) {
         return { type: "bit", value: ADUC841_BITS[lower] };
     }

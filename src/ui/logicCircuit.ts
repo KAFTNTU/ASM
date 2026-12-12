@@ -73,9 +73,22 @@ export interface LogicComponent {
   subcircuitId?: string;
 }
 
+export const FREE_WIRE_COMPONENT_ID = "__free__";
+
 export interface WireEndpoint {
   componentId: string;
   pinId: string;
+  freeX?: number;
+  freeY?: number;
+}
+
+export function isFreeWireEndpoint(endpoint: WireEndpoint | null | undefined): boolean {
+  return Boolean(
+    endpoint &&
+    endpoint.componentId === FREE_WIRE_COMPONENT_ID &&
+    Number.isFinite(endpoint.freeX) &&
+    Number.isFinite(endpoint.freeY),
+  );
 }
 
 export interface WireBendPoint {
@@ -730,6 +743,7 @@ function evaluateCircuitCore(
 
   const sourceByInput = new Map<string, LogicWire[]>();
   for (const wire of circuit.wires) {
+    if (isFreeWireEndpoint(wire.from) || isFreeWireEndpoint(wire.to)) continue;
     const destinationKey = key(wire.to.componentId, wire.to.pinId);
     const list = sourceByInput.get(destinationKey) ?? [];
     list.push(wire);
@@ -846,7 +860,7 @@ function evaluateCircuitCore(
           const s0 = input("s0");
           const s1 = input("s1");
           if (!isBinary(s0) || !isBinary(s1)) output("out", "X");
-          else output("out", input(`d${s0 + s1 * 2}`));
+          else output("out", normalizeUnary(input(`d${s0 + s1 * 2}`)));
           break;
         }
         case "DECODER2TO4": {
@@ -982,14 +996,16 @@ function evaluateCircuitCore(
           const inputPins = getPins(component).filter((pin) => pin.direction === "input");
           const overrides: Record<string, LogicValue> = {};
           inputPins.forEach((pin, index) => { overrides[`in${index}`] = input(pin.id); });
-          const nested = evaluateCircuitCore(
-            project,
-            component.subcircuitId,
-            undefined,
-            overrides,
-            depth + 1,
-            [...stack, circuitId],
-          ).result;
+          const nested = withInstanceState(component, nestedCircuit, false, () =>
+            evaluateCircuitCore(
+              project,
+              component.subcircuitId as string,
+              undefined,
+              overrides,
+              depth + 1,
+              [...stack, circuitId],
+            ).result,
+          );
           lastNestedResults.set(component.id, nested);
           const outputPorts = nestedCircuit.components.filter((item) => item.kind === "PORT_OUT").sort(comparePortIndex);
           outputPorts.forEach((port, index) => {
@@ -1256,33 +1272,128 @@ function advanceSequentialTree(
   depth = 0,
   stack: string[] = [],
 ): boolean {
-  if (visited.has(circuitId) || depth > 12) return false;
+  if (visited.has(circuitId) || depth > 12 || stack.includes(circuitId)) return false;
   visited.add(circuitId);
   const circuit = project.circuits[circuitId];
   if (!circuit) return false;
   let changed = advanceSequentialState(project, circuitId, result);
   for (const component of circuit.components) {
     if (component.kind !== "CUSTOM" || !component.subcircuitId) continue;
-    if (!project.circuits[component.subcircuitId]) continue;
+    const subcircuitId = component.subcircuitId;
+    const nestedCircuit = project.circuits[subcircuitId];
+    if (!nestedCircuit) continue;
     const overrides: Record<string, LogicValue> = {};
     getComponentPins(component, project)
       .filter((pin) => pin.direction === "input")
       .forEach((pin, index) => {
         overrides[`in${index}`] = result.pinValues.get(`${component.id}:${pin.id}`) ?? "Z";
       });
-    const nestedResult = evaluateCircuitCore(
-      project,
-      component.subcircuitId,
-      undefined,
-      overrides,
-      depth + 1,
-      [...stack, circuitId],
-    ).result;
-    changed =
-      advanceSequentialTree(project, component.subcircuitId, nestedResult, visited, depth + 1, [...stack, circuitId]) ||
-      changed;
+    // Every CUSTOM instance owns its sequential state (see withInstanceState), so each
+    // instance must be advanced, even when several instances share one subcircuit.
+    const nestedChanged = withInstanceState(component, nestedCircuit, true, () => {
+      const nestedResult = evaluateCircuitCore(
+        project,
+        subcircuitId,
+        undefined,
+        overrides,
+        depth + 1,
+        [...stack, circuitId],
+      ).result;
+      return advanceSequentialTree(project, subcircuitId, nestedResult, new Set(), depth + 1, [...stack, circuitId]);
+    });
+    changed = nestedChanged || changed;
   }
   return changed;
+}
+
+const INSTANCE_STATE_KEY = "instanceState";
+const INSTANCE_STATEFUL_KINDS = new Set<LogicComponentKind>([
+  "DFF",
+  "COUNTER4",
+  "SR_LATCH",
+  "JK_FF",
+  "T_FF",
+  "SHIFT_REG8",
+  "LOGIC_ANALYZER_8CH",
+  "CUSTOM",
+]);
+const subcircuitStateSync = new WeakMap<CircuitDefinition, {
+  signature: string;
+  epoch: number;
+  initialStates: Map<string, LogicComponent["state"]>;
+}>();
+
+export function resetLogicProjectInstanceStates(project: LogicProject): void {
+  for (const circuit of Object.values(project.circuits)) {
+    subcircuitStateSync.delete(circuit);
+    for (const component of circuit.components) {
+      if (component.kind === "CUSTOM") delete component.state?.[INSTANCE_STATE_KEY];
+    }
+  }
+}
+
+function subcircuitStateSignature(stateful: LogicComponent[]): string {
+  return JSON.stringify(stateful.map((item) => [item.id, item.state ?? {}]));
+}
+
+/**
+ * Runs `run` with the sequential state of one CUSTOM instance swapped into the shared
+ * subcircuit definition. With `persist`, the resulting state is saved on the instance and
+ * mirrored into the definition; external edits of the mirrored definition state (e.g. a
+ * simulation reset) invalidate all saved instance states of that subcircuit.
+ */
+function withInstanceState<T>(
+  instance: LogicComponent,
+  circuit: CircuitDefinition,
+  persist: boolean,
+  run: () => T,
+): T {
+  const stateful = circuit.components.filter((item) => item && INSTANCE_STATEFUL_KINDS.has(item.kind));
+  if (!stateful.length) return run();
+  const signature = subcircuitStateSignature(stateful);
+  let sync = subcircuitStateSync.get(circuit);
+  if (!sync || sync.signature !== signature) {
+    sync = {
+      signature,
+      epoch: sync ? sync.epoch + 1 : 0,
+      // The definition mirrors the last evaluation, but a fresh instance must
+      // start from the definition's initial state, not that instance's result.
+      initialStates: new Map(stateful.map((item) => [item.id, { ...item.state }])),
+    };
+    subcircuitStateSync.set(circuit, sync);
+  }
+  let saved: Record<string, unknown> | null = null;
+  const raw = isPlainObject(instance.state) ? instance.state[INSTANCE_STATE_KEY] : undefined;
+  if (typeof raw === "string") {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isPlainObject(parsed) && parsed.epoch === sync.epoch && isPlainObject(parsed.states)) saved = parsed.states;
+    } catch {
+      saved = null;
+    }
+  }
+  const originals = stateful.map((item) => item.state);
+  for (const item of stateful) {
+    const stored = saved?.[item.id];
+    item.state = isPlainObject(stored)
+      ? ({ ...stored } as LogicComponent["state"])
+      : { ...sync.initialStates.get(item.id) };
+  }
+  try {
+    return run();
+  } finally {
+    if (persist) {
+      const states: Record<string, LogicComponent["state"]> = {};
+      for (const item of stateful) states[item.id] = item.state;
+      if (!isPlainObject(instance.state)) instance.state = {};
+      instance.state[INSTANCE_STATE_KEY] = JSON.stringify({ epoch: sync.epoch, states });
+      sync.signature = subcircuitStateSignature(stateful);
+    } else {
+      stateful.forEach((item, index) => {
+        item.state = originals[index];
+      });
+    }
+  }
 }
 
 export function expandBuiltinComponent(
@@ -1669,20 +1780,22 @@ export function validateProject(project: unknown): string[] {
         const fromPinId = isPlainObject(rawFrom) && typeof rawFrom.pinId === "string" ? rawFrom.pinId : null;
         const toComponentId = isPlainObject(rawTo) && typeof rawTo.componentId === "string" ? rawTo.componentId : null;
         const toPinId = isPlainObject(rawTo) && typeof rawTo.pinId === "string" ? rawTo.pinId : null;
+        const fromFree = isPlainObject(rawFrom) && isFreeWireEndpoint(rawFrom as unknown as WireEndpoint);
+        const toFree = isPlainObject(rawTo) && isFreeWireEndpoint(rawTo as unknown as WireEndpoint);
 
         if (fromComponentId === null || fromPinId === null || toComponentId === null || toPinId === null) {
           errors.push(`${circuitName}: провід ${wireId} має некоректні кінцеві точки`);
         } else if (hasComponentsArray) {
-          const source = components.get(fromComponentId);
-          const destination = components.get(toComponentId);
-          if (!source || !destination) {
+          const source = fromFree ? undefined : components.get(fromComponentId);
+          const destination = toFree ? undefined : components.get(toComponentId);
+          if ((!fromFree && !source) || (!toFree && !destination)) {
             errors.push(`${circuitName}: провід ${wireId} посилається на відсутній елемент`);
           } else {
-            const sourcePin = getComponentPins(source, safeProject).find((pin) => pin.id === fromPinId);
-            const destinationPin = getComponentPins(destination, safeProject).find((pin) => pin.id === toPinId);
-            if (!sourcePin) errors.push(`${circuitName}: провід ${wireId} має невідомий контакт ${fromPinId}`);
-            if (!destinationPin) errors.push(`${circuitName}: провід ${wireId} має невідомий контакт ${toPinId}`);
-            if (sourcePin && destinationPin) {
+            const sourcePin = source ? getComponentPins(source, safeProject).find((pin) => pin.id === fromPinId) : undefined;
+            const destinationPin = destination ? getComponentPins(destination, safeProject).find((pin) => pin.id === toPinId) : undefined;
+            if (!fromFree && !sourcePin) errors.push(`${circuitName}: провід ${wireId} має невідомий контакт ${fromPinId}`);
+            if (!toFree && !destinationPin) errors.push(`${circuitName}: провід ${wireId} має невідомий контакт ${toPinId}`);
+            if (!fromFree && !toFree && sourcePin && destinationPin) {
               const sourceDomain = sourcePin.domain ?? "digital";
               const destinationDomain = destinationPin.domain ?? "digital";
               const analogWire = sourcePin.direction === "passive" && destinationPin.direction === "passive";

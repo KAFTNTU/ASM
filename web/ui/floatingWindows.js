@@ -441,6 +441,9 @@ function ensureFloatingWindowStyles() {
     flex-direction: column;
     gap: 8px;
   }
+  .leFloatWindow.leBenchInstWin .leFloatBody {
+    overflow: hidden;
+  }
   .leFloatResizeGrip {
     position: absolute;
     right: 0;
@@ -856,7 +859,7 @@ function ensureFloatingWindowStyles() {
     background: #0b1118;
     overflow: hidden;
     flex: 1 1 auto;
-    min-height: 180px;
+    min-height: 136px;
   }
   .lePlotWrap.reverseBg {
     background: #ffffff;
@@ -866,7 +869,7 @@ function ensureFloatingWindowStyles() {
     display: block;
     width: 100%;
     height: 100%;
-    min-height: 180px;
+    min-height: 136px;
     touch-action: none;
     cursor: crosshair;
   }
@@ -875,17 +878,9 @@ function ensureFloatingWindowStyles() {
     background: #ffffff;
   }
 
-  /* BNC / Banana Terminal Connection Strip */
+  /* BNC / Banana Terminal Connection Strip (hidden per user request) */
   .leTerminalStrip {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 5px;
-    padding: 5px 8px;
-    border: 1px solid var(--le-border-subtle, #cfd5dc);
-    border-radius: 5px;
-    background: var(--le-surface-2, #eaeef3);
-    flex: 0 0 auto;
+    display: none !important;
   }
   .leTerminalCaption {
     font-size: 9.5px;
@@ -945,7 +940,7 @@ function ensureFloatingWindowStyles() {
   .leWavePreviewSvg {
     display: block;
     width: 100%;
-    height: 82px;
+    height: 74px;
     border-radius: 5px;
     background: #081210;
     border: 1px solid #2c473d;
@@ -1190,7 +1185,7 @@ export function createFloatingWindowManager(hostContainer) {
             winEl.style.height = `${Math.round(height)}px`;
         }
         else {
-            winEl.style.maxHeight = `${Math.round(Math.max(220, host.height - 96))}px`;
+            winEl.style.maxHeight = `${Math.round(Math.max(220, host.height - WINDOW_MARGIN * 2))}px`;
         }
         const head = div("leFloatHead");
         const badgeText = spec.badge ?? spec.icon ?? "";
@@ -1334,7 +1329,7 @@ export function createFloatingWindowManager(hostContainer) {
                     else {
                         entry.el.style.height = "";
                         const curHost = getHostBounds();
-                        entry.el.style.maxHeight = `${Math.round(Math.max(220, curHost.height - 96))}px`;
+                        entry.el.style.maxHeight = `${Math.round(Math.max(220, curHost.height - WINDOW_MARGIN * 2))}px`;
                     }
                     clampEntryToBounds(entry);
                     handle.update();
@@ -2974,17 +2969,11 @@ export function openFunctionGeneratorPanel(winMgr, component, callbacks) {
         getComp().props.outputResistance = next;
         callbacks.onMutate(true, false);
     });
-    const terminalStrip = createTerminalStrip([
-        { pin: "+", label: "+", color: "#d92626", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("+") : undefined },
-        { pin: "COM", label: "COM", color: "#1f2937", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("COM") : undefined },
-        { pin: "-", label: "−", color: "#1f2937", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("-") : undefined },
-    ]);
     grid.append(freqField.wrap, ampField.wrap, offsetField.wrap, dutyField.wrap, phaseField.wrap, rOutField.wrap);
-    panel.append(topRow, previewSvg, grid, terminalStrip.el);
+    panel.append(topRow, previewSvg, grid);
     redrawPreview();
     let lastLiveVoltText = "";
     const refresh = () => {
-        terminalStrip.update();
         const comp = callbacks.getComponent ? callbacks.getComponent(component.id) : component;
         if (!comp)
             return;
@@ -3004,9 +2993,10 @@ export function openFunctionGeneratorPanel(winMgr, component, callbacks) {
         badge: "XFG",
         title: winTitle,
         content: panel,
-        width: 390,
-        minWidth: 340,
+        width: 424,
+        minWidth: 360,
         resizable: false,
+        className: "leBenchInstWin",
         onUpdate: refresh,
         onClose: callbacks.onClose,
     });
@@ -3126,11 +3116,7 @@ export function openMultimeterPanel(winMgr, component, callbacks) {
         refresh();
     });
     settingsWrap.append(rInField.wrap, rShuntField.wrap, iTestField.wrap);
-    const terminalStrip = createTerminalStrip([
-        { pin: "+", label: "+", color: "#d92626", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("+") : undefined },
-        { pin: "-", label: "−", color: "#1f2937", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("-") : undefined },
-    ]);
-    panel.append(lcdScreen, modeRow, couplingRow, terminalStrip.el, settingsToggle, settingsWrap);
+    panel.append(lcdScreen, modeRow, couplingRow, settingsToggle, settingsWrap);
     const syncControls = () => {
         const comp = getComp();
         const mode = normalizeMmMode(comp.props.mode);
@@ -3176,7 +3162,6 @@ export function openMultimeterPanel(winMgr, component, callbacks) {
         return { value: v, unit: "V" };
     };
     const refresh = () => {
-        terminalStrip.update();
         const comp = callbacks.getComponent ? callbacks.getComponent(component.id) : component;
         if (!comp)
             return;
@@ -3224,9 +3209,10 @@ export function openMultimeterPanel(winMgr, component, callbacks) {
         badge: "XMM",
         title: winTitle,
         content: panel,
-        width: 286,
-        minWidth: 256,
+        width: 308,
+        minWidth: 270,
         resizable: false,
+        className: "leBenchInstWin",
         onUpdate: refresh,
         onClose: callbacks.onClose,
     });
@@ -3258,21 +3244,14 @@ export function openWattmeterPanel(winMgr, component, callbacks) {
     const chipI = el("span", "leLcdChip", "I = 0.00 A");
     const chipS = el("span", "leLcdChip", "S = 0.00 VA");
     chipsRow.append(chipU, chipI, chipS);
-    const terminalStrip = createTerminalStrip([
-        { pin: "V+", label: "V+", color: "#d92626", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("V+") : undefined },
-        { pin: "V-", label: "V−", color: "#1f2937", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("V-") : undefined },
-        { pin: "I+", label: "I+", color: "#2563eb", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("I+") : undefined },
-        { pin: "I-", label: "I−", color: "#1f2937", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("I-") : undefined },
-    ]);
     lcd.append(dualGrid, chipsRow);
-    panel.append(lcd, terminalStrip.el);
+    panel.append(lcd);
     let lastP = "";
     let lastPf = "";
     let lastU = "";
     let lastI = "";
     let lastS = "";
     const refresh = () => {
-        terminalStrip.update();
         const comp = callbacks.getComponent ? callbacks.getComponent(component.id) : component;
         if (!comp)
             return;
@@ -3317,9 +3296,10 @@ export function openWattmeterPanel(winMgr, component, callbacks) {
         badge: "XWM",
         title: winTitle,
         content: panel,
-        width: 336,
-        minWidth: 290,
+        width: 356,
+        minWidth: 300,
         resizable: false,
+        className: "leBenchInstWin",
         onUpdate: refresh,
         onClose: callbacks.onClose,
     });
@@ -3505,14 +3485,8 @@ export function openBodePlotterPanel(winMgr, component, callbacks) {
         renderPlot();
     });
     dbMaxField.appendChild(dbMaxInput);
-    const terminalStrip = createTerminalStrip([
-        { pin: "IN+", label: "IN+", color: "#d92626", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("IN+") : undefined },
-        { pin: "IN-", label: "IN−", color: "#1f2937", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("IN-") : undefined },
-        { pin: "OUT+", label: "OUT+", color: "#2563eb", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("OUT+") : undefined },
-        { pin: "OUT-", label: "OUT−", color: "#1f2937", getNet: callbacks.getTerminalNet ? () => callbacks.getTerminalNet("OUT-") : undefined },
-    ]);
     controlsGrid.append(fStartField.wrap, fStopField.wrap, ppdField, dbMinField, dbMaxField);
-    panel.append(toolbar, plotWrap, readoutsBar, controlsGrid, terminalStrip.el);
+    panel.append(toolbar, plotWrap, readoutsBar, controlsGrid);
     const mapFreqX = (freq) => {
         const logMin = Math.log10(Math.max(1e-6, fStartHz));
         const logMax = Math.log10(Math.max(fStartHz * 1.01, fStopHz));
@@ -3770,7 +3744,6 @@ export function openBodePlotterPanel(winMgr, component, callbacks) {
     plotSvg.addEventListener("pointerup", stopCursorDrag);
     plotSvg.addEventListener("pointercancel", stopCursorDrag);
     const runSweep = () => {
-        terminalStrip.update();
         lastResult = callbacks.runAcSweep({
             fStartHz,
             fStopHz,
@@ -3835,23 +3808,21 @@ export function openBodePlotterPanel(winMgr, component, callbacks) {
         badge: "XBP",
         title: winTitle,
         content: panel,
-        width: 600,
-        height: 478,
-        minWidth: 440,
-        minHeight: 380,
+        width: 630,
+        height: 486,
+        minWidth: 480,
+        minHeight: 390,
         resizable: true,
+        className: "leBenchInstWin",
         onUpdate: () => {
-            // Bode sweep is on-demand so tick loop never stalls the UI; only terminal net badges refresh
-            terminalStrip.update();
+            // Bode sweep is on-demand so tick loop never stalls the UI
         },
         onClose: callbacks.onClose,
     });
     runSweep();
     const handle = {
         window: win,
-        refresh: () => {
-            terminalStrip.update();
-        },
+        refresh: () => { },
         close: () => win.close(),
     };
     activePanelHandles.set(win, handle);
@@ -4615,25 +4586,6 @@ export function openLogicAnalyzerPanel(winMgr, component, callbacks) {
     rT2.style.color = "#0284c7";
     rBus.style.marginLeft = "auto";
     readouts.append(t1Prev, rT1, t1Next, t2Prev, rT2, t2Next, rDt, rFreq, rBus);
-    const resolveLaNet = (pinId) => {
-        if (!callbacks.getTerminalNet)
-            return "";
-        return callbacks.getTerminalNet(pinId) || callbacks.getTerminalNet(pinId.toUpperCase()) || "";
-    };
-    const terminalStrip = createTerminalStrip([
-        ...LA_CHANNEL_COLORS.map((color, idx) => ({
-            pin: `d${idx}`,
-            label: `D${idx}`,
-            color,
-            getNet: callbacks.getTerminalNet ? () => resolveLaNet(`d${idx}`) : undefined,
-        })),
-        {
-            pin: "trig",
-            label: "TRIG",
-            color: "#d97706",
-            getNet: callbacks.getTerminalNet ? () => resolveLaNet("trig") : undefined,
-        },
-    ]);
     const applyLaTheme = () => {
         mainBgRect.setAttribute("fill", reverseBg ? "#ffffff" : "#080e14");
         labelBgRect.setAttribute("fill", reverseBg ? "#f1f5f9" : "#0e1722");
@@ -4690,7 +4642,7 @@ export function openLogicAnalyzerPanel(winMgr, component, callbacks) {
         ];
         downloadBlob(`\uFEFF${lines.join("\r\n")}`, "logic-analyzer.csv", "text/csv;charset=utf-8");
     });
-    panel.append(toolbar, plotWrap, readouts, terminalStrip.el);
+    panel.append(toolbar, plotWrap, readouts);
     const readLaneVal = (sample, lane) => {
         if (lane === 0)
             return sample.clk ?? "Z";
@@ -4804,7 +4756,6 @@ export function openLogicAnalyzerPanel(winMgr, component, callbacks) {
     svg.addEventListener("pointercancel", endCursorDrag);
     const refresh = () => {
         syncRunBtn();
-        terminalStrip.update();
         const comp = callbacks.getComponent ? callbacks.getComponent(component.id) : component;
         if (!comp)
             return;
@@ -4927,11 +4878,12 @@ export function openLogicAnalyzerPanel(winMgr, component, callbacks) {
         badge: "XLA",
         title: winTitle,
         content: panel,
-        width: 640,
-        height: 454,
-        minWidth: 480,
-        minHeight: 356,
+        width: 660,
+        height: 464,
+        minWidth: 500,
+        minHeight: 360,
         resizable: true,
+        className: "leBenchInstWin",
         onUpdate: refresh,
         onClose: callbacks.onClose,
     });

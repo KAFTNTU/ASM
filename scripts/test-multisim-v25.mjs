@@ -21,6 +21,7 @@ import {
   getComponentBounds,
   getComponentPins,
   getPinPosition,
+  isFreeWireEndpoint,
   stepLogicProject,
   validateProject,
 } from "../web/ui/logicCircuit.js";
@@ -51,6 +52,7 @@ import {
 } from "../web/ui/circuitPersistence.js";
 import {
   assignDistinctNetWireColors,
+  captureNetWireMembership,
   computeWireNetIds,
   findNearestWireSegmentHit,
   isAutoDefaultBendPoints,
@@ -58,6 +60,7 @@ import {
   routeLiveWirePreview,
   routeWireWithPinDirections,
   snapToGrid,
+  stabilizeCircuitNetWireColors,
 } from "../web/ui/circuitGeometry.js";
 import {
   formatGridStepOption,
@@ -72,6 +75,7 @@ import {
   printSchematicSheet,
   runElectricalRulesCheck,
 } from "../web/ui/multisimWorkspacePanels.js";
+import { resolveStatefulAnalogSymbol } from "../web/ui/statefulSymbolGeometry.js";
 import { Board } from "../web/vm/board.js";
 
 const rootDir = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -1786,7 +1790,212 @@ function buildBiasedAnalogCircuitForKind(kind, customProps = {}) {
     eq(snapToGrid(33, 10), 30, "snapToGrid supports 10px step");
     eq(snapToGrid(33, 5), 35, "snapToGrid supports 5px step");
     eq(snapToGrid(33, 40), 40, "snapToGrid supports 40px step");
+
+    // Stable per-node wire colors across additions, T-branches, theme switches, and deletions
+    const { circuit: stabCircuit, add: sAdd, wire: sWire } = makeAnalogFixture("Stable Node Colors");
+    const cR2 = sAdd("A_RESISTOR", "R2", { resistance: 100 });
+    const cR3 = sAdd("A_RESISTOR", "R3", { resistance: 100 });
+    const cV1 = sAdd("A_VDC", "V1", { voltage: 5 });
+    const cR1 = sAdd("A_RESISTOR", "R1", { resistance: 100 });
+    const cXsc = sAdd("A_OSCILLOSCOPE_2CH", "XSC1");
+    // Draw Node 1 first (between R2 and R3)
+    sWire(cR2, "1", cR3, "1");
+    const wNode1 = stabCircuit.wires[0];
+    stabilizeCircuitNetWireColors(stabCircuit);
+    const initialNode1Color = wNode1.color;
+    ok(Boolean(initialNode1Color), "Node 1 receives a persistent canonical color immediately");
+    // Now draw Node 2 between earlier-ID components (V1 and R1) -> Node 1 MUST NOT change color!
+    sWire(cV1, "+", cR1, "1");
+    const wNode2 = stabCircuit.wires[1];
+    stabilizeCircuitNetWireColors(stabCircuit);
+    eq(wNode1.color, initialNode1Color, "Adding another wire elsewhere never shifts existing Node 1 color");
+    ok(wNode2.color && wNode2.color !== wNode1.color, "New independent Node 2 gets a distinct color");
+    // Add a T-branch to Node 1 -> inherits Node 1 color!
+    sWire(cXsc, "A+", cR2, "1");
+    const wBranch1 = stabCircuit.wires[2];
+    stabilizeCircuitNetWireColors(stabCircuit);
+    eq(wBranch1.color, initialNode1Color, "Branch added to Node 1 inherits exact Node 1 color");
+    // Delete Node 2 -> Node 1 and its branch still keep their exact color!
+    const prevMem = captureNetWireMembership(stabCircuit);
+    stabCircuit.wires = stabCircuit.wires.filter((w) => w.id !== wNode2.id);
+    stabilizeCircuitNetWireColors(stabCircuit, prevMem);
+    eq(wNode1.color, initialNode1Color, "Deleting Node 2 never alters Node 1 color");
+    eq(wBranch1.color, initialNode1Color, "Deleting Node 2 never alters Node 1 branch color");
   }
+
+  // 9.6 Stateful Analog Symbol Geometry & Instantaneous Paused Visual State Updates
+  {
+    const assertSkippedStaticBlade = (kind, spec) => {
+      const def = getAnalogDefinition(kind);
+      ok(def && spec !== null, `${kind} resolves stateful symbol spec`);
+      ok(def.paths.some((p) => spec.skipPaths.has(p)), `${kind} skipPaths suppresses static default blade path`);
+    };
+
+    const swOpen = resolveStatefulAnalogSymbol("A_SWITCH", {}, { closed: false });
+    const swClosed = resolveStatefulAnalogSymbol("A_SWITCH", {}, { closed: true });
+    assertSkippedStaticBlade("A_SWITCH", swOpen);
+    ok(swOpen.bladePath && swClosed.bladePath && swOpen.bladePath !== swClosed.bladePath, "A_SWITCH open vs closed bladePaths are distinct");
+    eq(swOpen.actuatorBox?.mode, "toggle", "A_SWITCH exposes toggle actuatorBox");
+
+    const pbReleased = resolveStatefulAnalogSymbol("A_PUSH_BUTTON", {}, { pressed: false });
+    const pbPressed = resolveStatefulAnalogSymbol("A_PUSH_BUTTON", {}, { pressed: true });
+    assertSkippedStaticBlade("A_PUSH_BUTTON", pbReleased);
+    ok(pbReleased.bladePath !== pbPressed.bladePath && pbPressed.bladePath.includes("M20 37 H60"), "A_PUSH_BUTTON plunger drops cleanly onto contacts when pressed");
+    eq(pbReleased.actuatorBox?.mode, "momentary", "A_PUSH_BUTTON exposes momentary actuatorBox");
+
+    const spdt0 = resolveStatefulAnalogSymbol("A_SPDT_SWITCH", {}, { position: 0 });
+    const spdt1 = resolveStatefulAnalogSymbol("A_SPDT_SWITCH", {}, { position: 1 });
+    assertSkippedStaticBlade("A_SPDT_SWITCH", spdt0);
+    ok(spdt0.bladePath !== spdt1.bladePath, "A_SPDT_SWITCH positions 0 and 1 produce distinct blades");
+
+    const dpstOpen = resolveStatefulAnalogSymbol("A_DPST_SWITCH", {}, { closed: false });
+    const dpstClosed = resolveStatefulAnalogSymbol("A_DPST_SWITCH", {}, { closed: true });
+    assertSkippedStaticBlade("A_DPST_SWITCH", dpstOpen);
+    ok(dpstOpen.bladePath !== dpstClosed.bladePath && dpstOpen.linkagePath !== dpstClosed.linkagePath, "A_DPST_SWITCH moves both blades and dashed linkage");
+
+    const dpdt0 = resolveStatefulAnalogSymbol("A_DPDT_SWITCH", {}, { position: 0 });
+    const dpdt1 = resolveStatefulAnalogSymbol("A_DPDT_SWITCH", {}, { position: 1 });
+    assertSkippedStaticBlade("A_DPDT_SWITCH", dpdt0);
+    ok(dpdt0.bladePath !== dpdt1.bladePath && dpdt0.linkagePath !== dpdt1.linkagePath, "A_DPDT_SWITCH moves both blades and dashed linkage");
+
+    const rotarySpecs = [0, 1, 2, 3].map((position) => resolveStatefulAnalogSymbol("A_ROTARY_SWITCH_1P4T", {}, { position }));
+    assertSkippedStaticBlade("A_ROTARY_SWITCH_1P4T", rotarySpecs[0]);
+    eq(new Set(rotarySpecs.map((s) => s.bladePath)).size, 4, "A_ROTARY_SWITCH_1P4T produces 4 distinct wiper paths");
+
+    const relOff = resolveStatefulAnalogSymbol("A_RELAY", {}, { energized: false });
+    const relOn = resolveStatefulAnalogSymbol("A_RELAY", {}, { energized: true });
+    assertSkippedStaticBlade("A_RELAY", relOff);
+    ok(relOff.bladePath !== relOn.bladePath && relOff.linkagePath !== relOn.linkagePath, "A_RELAY armature and coil coupling update when energized");
+
+    const relSpdtOff = resolveStatefulAnalogSymbol("A_RELAY_SPDT", {}, { energized: false });
+    const relSpdtOn = resolveStatefulAnalogSymbol("A_RELAY_SPDT", {}, { energized: true });
+    assertSkippedStaticBlade("A_RELAY_SPDT", relSpdtOff);
+    ok(relSpdtOff.bladePath !== relSpdtOn.bladePath && relSpdtOff.linkagePath !== relSpdtOn.linkagePath, "A_RELAY_SPDT switches cleanly from NC to NO");
+
+    const aswOff = resolveStatefulAnalogSymbol("A_ANALOG_SWITCH", {}, { closed: false });
+    const aswOn = resolveStatefulAnalogSymbol("A_ANALOG_SWITCH", {}, { closed: true });
+    assertSkippedStaticBlade("A_ANALOG_SWITCH", aswOff);
+    ok(aswOff.bladePath !== aswOn.bladePath && aswOff.linkagePath !== aswOn.linkagePath, "A_ANALOG_SWITCH blade and control link update");
+
+    const fuseIntact = resolveStatefulAnalogSymbol("A_FUSE", {}, { blown: false });
+    const fuseBlown = resolveStatefulAnalogSymbol("A_FUSE", {}, { blown: true });
+    assertSkippedStaticBlade("A_FUSE", fuseIntact);
+    ok(fuseIntact.bladePath !== fuseBlown.bladePath && fuseIntact.brokenState === false && fuseBlown.brokenState === true, "A_FUSE distinguishes intact vs blown element");
+
+    const potPaths = [0, 0.5, 1].map((position) => {
+      const s = resolveStatefulAnalogSymbol("A_POTENTIOMETER", { position }, {});
+      assertSkippedStaticBlade("A_POTENTIOMETER", s);
+      return s.bladePath;
+    });
+    eq(new Set(potPaths).size, 3, "A_POTENTIOMETER wiper shifts across positions 0, 0.5, 1");
+
+    const solIdle = resolveStatefulAnalogSymbol("A_SOLENOID", {}, { previousCurrent: 0, forceNewton: 0 });
+    const solActive = resolveStatefulAnalogSymbol("A_SOLENOID", {}, { previousCurrent: 0.25, forceNewton: 0.25 });
+    assertSkippedStaticBlade("A_SOLENOID", solIdle);
+    ok(solIdle.bladePath !== solActive.bladePath, "A_SOLENOID plunger shifts when energized");
+
+    const fanStopped = resolveStatefulAnalogSymbol("A_DC_FAN", {}, { speedRpm: 0 }, 0);
+    const fanSpinA = resolveStatefulAnalogSymbol("A_DC_FAN", {}, { speedRpm: 1800 }, 0.1);
+    const fanSpinB = resolveStatefulAnalogSymbol("A_DC_FAN", {}, { speedRpm: 1800 }, 0.25);
+    assertSkippedStaticBlade("A_DC_FAN", fanStopped);
+    eq(new Set([fanStopped.bladePath, fanSpinA.bladePath, fanSpinB.bladePath]).size, 3, "A_DC_FAN rotates petals smoothly across simulation time");
+
+    // Paused (advanceState: false) interactive switch -> relay -> LED visual state propagation
+    const { project: pPaused, circuit: cPaused, add: pAdd, wire: pWire } = makeAnalogFixture("Paused Relay LED");
+    const pGnd = pAdd("A_GND", "GND");
+    const pVcoil = pAdd("A_VDC", "VCOIL", { voltage: 9 });
+    const pVload = pAdd("A_VDC", "VLOAD", { voltage: 5 });
+    const pSw = pAdd("A_SWITCH", "S1");
+    const pRelay = pAdd("A_RELAY", "K1");
+    const pR = pAdd("A_RESISTOR", "R1", { resistance: 220 });
+    const pLed = pAdd("A_LED", "LED1");
+    const pVm = pAdd("A_VOLTMETER", "VM1");
+
+    pWire(pVcoil, "-", pGnd, "1");
+    pWire(pVcoil, "+", pSw, "1");
+    pWire(pSw, "2", pRelay, "COIL1");
+    pWire(pRelay, "COIL2", pGnd, "1");
+    pWire(pVload, "-", pGnd, "1");
+    pWire(pVload, "+", pRelay, "COM");
+    pWire(pRelay, "NO", pR, "1");
+    pWire(pR, "2", pLed, "A");
+    pWire(pLed, "K", pGnd, "1");
+    pWire(pVm, "+", pLed, "A");
+    pWire(pVm, "-", pGnd, "1");
+
+    pSw.state.closed = false;
+    evaluateAnalogCircuit(pPaused, cPaused.id, { advanceState: false });
+    eq(pRelay.state.energized, false, "Relay starts de-energized when S1 is open (paused)");
+    near(Number(pLed.state.brightness ?? 0), 0, 1e-6, "LED brightness is ~0 when relay is open (paused)");
+
+    pSw.state.closed = true;
+    const pausedClosedRes = evaluateAnalogCircuit(pPaused, cPaused.id, { advanceState: false });
+    ok(pausedClosedRes.converged && pausedClosedRes.errors.length === 0, "Paused relay+LED solve converges cleanly");
+    eq(pRelay.state.energized, true, "Toggling S1 with advanceState:false immediately energizes A_RELAY");
+    ok(Number(pLed.state.brightness) > 0, "Toggling S1 with advanceState:false immediately lights downstream A_LED");
+    ok(Number(pVm.state.displayValue) > 1.5, "Voltmeter displayValue updates immediately while paused");
+
+    pSw.state.closed = false;
+    evaluateAnalogCircuit(pPaused, cPaused.id, { advanceState: false });
+    eq(pRelay.state.energized, false, "Opening S1 while paused immediately de-energizes A_RELAY");
+    near(Number(pLed.state.brightness ?? 0), 0, 1e-6, "Opening S1 while paused immediately turns off downstream A_LED");
+  }
+}
+
+{
+  // Same-net overlap regression: RBE.2 (140, 260) pointing +X to target pin (260, 140) pointing -X
+  // when existing same-net wires already cover (140, 140)->(260, 140) and (140, 140)->(140, 260)
+  // must choose the clean 1-corner L-route via (260, 260) instead of overlapping (200, 140)->(260, 140).
+  const lBends = routeWireWithPinDirections(
+    { x: 140, y: 260 },
+    { x: 260, y: 140 },
+    { dx: 1, dy: 0 },
+    { dx: -1, dy: 0 },
+    10,
+    {
+      obstacles: [],
+      existingWires: [
+        { points: [{ x: 140, y: 140 }, { x: 260, y: 140 }], sameNet: true },
+        { points: [{ x: 140, y: 140 }, { x: 140, y: 260 }], sameNet: true },
+      ],
+    },
+  );
+  const lPoly = orthogonalRoutePoints({ x: 140, y: 260 }, lBends, { x: 260, y: 140 });
+  eq(lPoly.length, 3, "Same-net overlap avoidance prefers clean 1-corner L-route over Z-route overlapping upper wire");
+  eq(lPoly[1].x, 260, "L-route corner X aligns with target pin X=260");
+  eq(lPoly[1].y, 260, "L-route corner Y stays at source pin Y=260");
+}
+
+{
+  // Free wire endpoint (Ctrl+LMB component detachment): open circuit + schema validation
+  eq(
+    isFreeWireEndpoint({ componentId: "__free__", pinId: "free_w1_to_1", freeX: 200, freeY: 120 }),
+    true,
+    "isFreeWireEndpoint recognizes valid detached wire endpoint",
+  );
+  eq(
+    isFreeWireEndpoint({ componentId: "r1", pinId: "1" }),
+    false,
+    "isFreeWireEndpoint rejects standard component pin endpoint",
+  );
+  const pDetach = createEmptyLogicProject("DetachTest");
+  const cDetach = pDetach.circuits[pDetach.rootCircuitId];
+  const vSrc = createComponent("A_VDC", 100, 100, new Set());
+  const rDetached = createComponent("A_RESISTOR", 260, 100, new Set([vSrc.id]));
+  const gndDet = createComponent("A_GND", 100, 220, new Set([vSrc.id, rDetached.id]));
+  vSrc.props.voltage = 5;
+  rDetached.props.resistance = 1000;
+  cDetach.components.push(vSrc, rDetached, gndDet);
+  cDetach.wires.push(
+    { id: "w_det_top", from: { componentId: vSrc.id, pinId: "+" }, to: { componentId: "__free__", pinId: "free_w_det_top_to_1", freeX: 260, freeY: 120 }, bendPoints: [{ x: 200, y: 120 }] },
+    { id: "w_det_gnd1", from: { componentId: vSrc.id, pinId: "-" }, to: { componentId: gndDet.id, pinId: "1" } },
+    { id: "w_det_gnd2", from: { componentId: rDetached.id, pinId: "2" }, to: { componentId: gndDet.id, pinId: "1" } },
+  );
+  const detErrors = validateProject(pDetach);
+  eq(detErrors.length, 0, `validateProject accepts detached free wire endpoints (errors=${detErrors.join("; ")})`);
+  const detEval = evaluateAnalogCircuit(pDetach, cDetach.id, { advanceState: false });
+  near(Number(rDetached.state.current ?? 0), 0, 1e-9, "Detached wire acts as open circuit (0 A through R)");
+  ok(Boolean(detEval), "evaluateAnalogCircuit completes cleanly with detached wire endpoints");
 }
 
 console.log(`PASS test-multisim-v25: ${assertions} assertions verified (98 analog kinds, 40 digital kinds, 224+48 catalog models, Bode/DC Sweep/Trapezoidal LC, 12 examples, v27 Multisim Workspace/Wiring/NetColors/Picker)`);

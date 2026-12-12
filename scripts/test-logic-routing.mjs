@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import {
+  detectWireCrossingsAndJunctions,
+  orthogonalRoutePoints,
+  routeWireWithPinDirections,
+} from '../web/ui/circuitGeometry.js';
+import {
   cloneProject,
   createComponent,
   createEmptyLogicProject,
@@ -38,5 +43,46 @@ eq(evaluateCircuit(saved, saved.rootCircuitId).pinValues.get(`${target.id}:in`),
 
 savedWire.bendPoints = [{ x: Number.NaN, y: 80 }];
 ok(validateProject(saved).some((error) => error.includes('координату точки згину') || error.includes('координати маршруту')), 'invalid bend-point coordinates are rejected');
+
+{
+  const from = { x: 0, y: 0 };
+  const to = { x: 200, y: 0 };
+  const obstacle = { x: 80, y: -25, width: 40, height: 50 };
+  const bends = routeWireWithPinDirections(from, to, null, null, 10, { obstacles: [obstacle] });
+  const points = orthogonalRoutePoints(from, bends, to);
+  ok(points.length > 2, 'obstacle routing still works with no pin exit hints');
+  for (let i = 1; i < points.length; i += 1) {
+    const a = points[i - 1];
+    const b = points[i];
+    const crossesBody = a.y === b.y
+      ? a.y > obstacle.y && a.y < obstacle.y + obstacle.height &&
+        Math.min(a.x, b.x) < obstacle.x + obstacle.width && Math.max(a.x, b.x) > obstacle.x
+      : a.x > obstacle.x && a.x < obstacle.x + obstacle.width &&
+        Math.min(a.y, b.y) < obstacle.y + obstacle.height && Math.max(a.y, b.y) > obstacle.y;
+    ok(!crossesBody, 'wire avoids the obstacle on every segment');
+  }
+}
+
+{
+  // A long import can place endpoints far apart. Crossing detection must
+  // inspect the occupied buckets rather than stepping across empty space.
+  const x = 1e9;
+  const from = { x: -x, y: 0 };
+  const to = { x, y: 0 };
+  const existing = [{ x: 0, y: -40 }, { x: 0, y: 40 }];
+  const result = detectWireCrossingsAndJunctions([
+    { id: 'wide', netId: 'wide-net', points: [from, to] },
+    { id: 'cross', netId: 'cross-net', points: existing },
+  ]);
+  assert.deepEqual(result.crossingsByWire.get('wide'), [{ x: 0, y: 0 }]);
+  assertions += 1;
+  eq(result.junctions.length, 0, 'a crossing across a sparse span is not a connection');
+  const bends = routeWireWithPinDirections(from, to, null, null, 10, {
+    existingWires: [{ points: existing }],
+  });
+  const points = orthogonalRoutePoints(from, bends, to);
+  assert.deepEqual([points[0], points.at(-1)], [from, to]);
+  assertions += 1;
+}
 
 console.log(`Logic-wire routing tests: PASS (${assertions} assertions)`);

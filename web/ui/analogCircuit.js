@@ -233,7 +233,7 @@ export const ANALOG_COMPONENTS = [
     {
         kind: "A_ELECTROLYTIC_CAPACITOR", category: "Основні", title: "Електролітичний конденсатор", description: "Полярний конденсатор", referencePrefix: "C",
         width: 60, height: 40, pins: [{ id: "+", label: "+", x: 0, y: 20 }, { id: "-", label: "−", x: 60, y: 20 }],
-        paths: ["M0 20 H26", "M34 20 H60", "M26 9 V31", "M38 9 Q30 20 38 31", "M14 11 H20", "M17 8 V14"],
+        paths: ["M0 20 H26", "M34 20 H60", "M26 9 V31", "M38 9 Q30 20 38 31", "M15 11 H21", "M18 8 V14"],
         defaultParameters: { capacitance: 100e-6, maxVoltage: 16, initialVoltage: 0 }, primaryParameter: "capacitance",
         controls: [
             { key: "capacitance", label: "Ємність", unit: "Ф", min: 1e-9, max: 100, step: 1e-6, presets: ELECTROLYTIC_C_PRESETS },
@@ -590,7 +590,7 @@ export const ANALOG_COMPONENTS = [
     {
         kind: "A_PUSH_BUTTON", category: "Основні", title: "Кнопка NO", description: "Замкнена лише під час натискання", referencePrefix: "SB",
         width: 80, height: 60, pins: [{ id: "1", label: "1", x: 0, y: 40 }, { id: "2", label: "2", x: 80, y: 40 }],
-        paths: ["M0 40 H20", "M60 40 H80", "M20 40 A3 3 0 1 1 26 40 A3 3 0 1 1 20 40", "M54 40 A3 3 0 1 1 60 40 A3 3 0 1 1 54 40", "M22 24 H58", "M40 24 V8"],
+        paths: ["M0 40 H20", "M60 40 H80", "M20 40 A3 3 0 1 1 26 40 A3 3 0 1 1 20 40", "M54 40 A3 3 0 1 1 60 40 A3 3 0 1 1 54 40", "M20 26 H60", "M40 26 V10", "M33 10 H47"],
         defaultParameters: { closedResistance: 0.001, openResistance: 1e12 }, defaultState: { pressed: false },
         controls: [
             { key: "closedResistance", label: "Опір натиснутої", unit: "Ω", min: 0.000001, max: 1e6, step: 0.001 },
@@ -729,7 +729,7 @@ export const ANALOG_COMPONENTS = [
             { id: "COIL1", label: "A1", x: 0, y: 30 }, { id: "COIL2", label: "A2", x: 0, y: 90 },
             { id: "COM", label: "COM", x: 120, y: 70 }, { id: "NC", label: "NC", x: 120, y: 30 }, { id: "NO", label: "NO", x: 120, y: 100 },
         ],
-        paths: ["M0 30 H24", "M0 90 H24", "M24 20 H44 V100 H24 Z", "M24 34 L44 47 M24 60 L44 73 M24 84 L44 97", "M120 70 L108 66", "M120 30 L108 28", "M120 100 L108 104", "M102 66 A3 3 0 1 1 108 66 A3 3 0 1 1 102 66", "M102 28 A3 3 0 1 1 108 28 A3 3 0 1 1 102 28", "M102 104 A3 3 0 1 1 108 104 A3 3 0 1 1 102 104", "M104 66 L79 32", "M56 14 V106"],
+        paths: ["M0 30 H24", "M0 90 H24", "M24 20 H44 V100 H24 Z", "M24 34 L44 47 M24 60 L44 73 M24 84 L44 97", "M120 70 L108 66", "M120 30 L108 28", "M120 100 L108 104", "M102 66 A3 3 0 1 1 108 66 A3 3 0 1 1 102 66", "M102 28 A3 3 0 1 1 108 28 A3 3 0 1 1 102 28", "M102 104 A3 3 0 1 1 108 104 A3 3 0 1 1 102 104", "M105 63 V31", "M56 14 V106"],
         defaultParameters: { coilResistance: 400, operateVoltage: 5, releaseVoltage: 2, contactResistance: 0.05, openResistance: 1e12 }, defaultState: { energized: false }, primaryParameter: "coilResistance",
         controls: [
             { key: "coilResistance", label: "Опір котушки", unit: "Ω", min: 0.01, max: 1e9, step: 1, presets: [70, 125, 400, 720, 1000] },
@@ -900,21 +900,21 @@ export const ANALOG_COMPONENTS = [
     {
         kind: "A_DPST_SWITCH", category: "Електромеханіка", title: "Перемикач DPST", description: "Два синхронно керовані нормально розімкнені контакти", referencePrefix: "S",
         width: 120, height: 80, pins: [{ id: "1A", label: "1A", x: 0, y: 20 }, { id: "1B", label: "1B", x: 120, y: 20 }, { id: "2A", label: "2A", x: 0, y: 60 }, { id: "2B", label: "2B", x: 120, y: 60 }],
-        paths: ["M0 20 H20 L24 24", "M88 24 L92 20 H120", "M24 24 L84 10", "M0 60 H20 L24 58", "M88 58 L92 60 H120", "M24 58 L84 44", "M54 12 V46", "M49 29 H59"],
+        paths: ["M0 20 H25", "M95 20 H120", "M25 20 A3 3 0 1 1 31 20 A3 3 0 1 1 25 20", "M89 20 A3 3 0 1 1 95 20 A3 3 0 1 1 89 20", "M0 60 H25", "M95 60 H120", "M25 60 A3 3 0 1 1 31 60 A3 3 0 1 1 25 60", "M89 60 A3 3 0 1 1 95 60 A3 3 0 1 1 89 60", "M30 18 L88 5", "M30 58 L88 45"],
         defaultParameters: { closedResistance: 0.02, openResistance: 1e12 }, defaultState: { closed: false }, primaryParameter: "closedResistance",
         controls: [{ key: "closedResistance", label: "Опір замкненого контакту", unit: "Ω", min: 1e-6, max: 100, step: 0.01, presets: [0.001, 0.01, 0.02, 0.05, 0.1] }],
     },
     {
         kind: "A_DPDT_SWITCH", category: "Електромеханіка", title: "Перемикач DPDT", description: "Два синхронні перекидні контакти", referencePrefix: "S",
         width: 140, height: 100, pins: [{ id: "COM1", label: "COM1", x: 0, y: 30 }, { id: "A1", label: "A1", x: 140, y: 10 }, { id: "B1", label: "B1", x: 140, y: 50 }, { id: "COM2", label: "COM2", x: 0, y: 80 }, { id: "A2", label: "A2", x: 140, y: 60 }, { id: "B2", label: "B2", x: 140, y: 90 }],
-        paths: ["M0 30 H28", "M112 14 L118 10 H140", "M112 46 L118 50 H140", "M28 30 L106 14", "M0 80 H24 L28 76", "M112 60 H140", "M112 92 L118 90 H140", "M28 76 L106 60", "M68 22 V68", "M63 45 H73"],
+        paths: ["M0 30 H25", "M25 30 A3 3 0 1 1 31 30 A3 3 0 1 1 25 30", "M115 10 H140", "M109 10 A3 3 0 1 1 115 10 A3 3 0 1 1 109 10", "M115 50 H140", "M109 50 A3 3 0 1 1 115 50 A3 3 0 1 1 109 50", "M0 80 H25", "M25 80 A3 3 0 1 1 31 80 A3 3 0 1 1 25 80", "M115 64 L122 60 H140", "M109 64 A3 3 0 1 1 115 64 A3 3 0 1 1 109 64", "M115 92 L122 90 H140", "M109 92 A3 3 0 1 1 115 92 A3 3 0 1 1 109 92", "M31 29 L109 11", "M31 79 L109 65"],
         defaultParameters: { closedResistance: 0.02, openResistance: 1e12 }, defaultState: { position: 0 }, primaryParameter: "closedResistance",
         controls: [{ key: "closedResistance", label: "Опір замкненого контакту", unit: "Ω", min: 1e-6, max: 100, step: 0.01, presets: [0.001, 0.01, 0.02, 0.05, 0.1] }],
     },
     {
         kind: "A_ROTARY_SWITCH_1P4T", category: "Електромеханіка", title: "Поворотний перемикач 1P4T", description: "Один загальний контакт і чотири фіксовані положення", referencePrefix: "S",
         width: 140, height: 120, pins: [{ id: "COM", label: "COM", x: 0, y: 60 }, { id: "T1", label: "1", x: 140, y: 20 }, { id: "T2", label: "2", x: 140, y: 40 }, { id: "T3", label: "3", x: 140, y: 70 }, { id: "T4", label: "4", x: 140, y: 100 }],
-        paths: ["M0 60 H30 L34 58", "M104 16 L112 20 H140", "M104 44 L112 40 H140", "M104 72 L112 70 H140", "M104 100 H140", "M34 58 L98 16", "M72 58 A28 28 0 0 1 92 78"],
+        paths: ["M0 60 H28", "M28 60 A3 3 0 1 1 34 60 A3 3 0 1 1 28 60", "M108 20 H140", "M102 20 A3 3 0 1 1 108 20 A3 3 0 1 1 102 20", "M108 40 H140", "M102 40 A3 3 0 1 1 108 40 A3 3 0 1 1 102 40", "M108 70 H140", "M102 70 A3 3 0 1 1 108 70 A3 3 0 1 1 102 70", "M108 100 H140", "M102 100 A3 3 0 1 1 108 100 A3 3 0 1 1 102 100", "M34 58.5 L102 21"],
         defaultParameters: { closedResistance: 0.03, openResistance: 1e12 }, defaultState: { position: 0 }, primaryParameter: "closedResistance",
         controls: [{ key: "closedResistance", label: "Опір контакту", unit: "Ω", min: 1e-6, max: 100, step: 0.01, presets: [0.01, 0.03, 0.05, 0.1] }],
     },
@@ -2249,7 +2249,71 @@ function checkFloatingIslands(analogComponents, nodeOf, nodeOfKey, pinConnected,
         warnings.push(`Плаваючий вузол без зв’язку з GND: перевірте підключення землі для ${unique(floatingLabels).join(", ")}.`);
     }
 }
+function getComponentBranchNames(component) {
+    switch (component.kind) {
+        case "A_VDC":
+        case "A_VAC":
+        case "A_BATTERY":
+        case "A_PULSE_VOLTAGE_SOURCE":
+        case "A_PWM_SOURCE":
+        case "A_OP_AMP":
+        case "A_COMPARATOR":
+        case "A_VCVS":
+        case "A_INSTRUMENTATION_AMP":
+        case "A_VREG_FIXED":
+        case "A_LM317":
+        case "A_TIMER_555":
+        case "A_THERMOCOUPLE":
+        case "A_HALL_SENSOR":
+        case "A_PRESSURE_SENSOR":
+        case "A_CURRENT_SENSOR":
+        case "A_MICROPHONE":
+        case "A_AMMETER":
+        case "A_CURRENT_PROBE":
+        case "A_WATTMETER":
+            return [component.id];
+        case "A_MULTIMETER": {
+            const mode = resolveMultimeterMode(component.props);
+            return mode === "IDC" || mode === "IAC" ? [component.id] : [];
+        }
+        case "A_FUNCTION_GEN":
+            return [`${component.id}:P`, `${component.id}:N`];
+        case "A_TRANSFORMER":
+            return [`${component.id}:P`, `${component.id}:S`];
+        default:
+            return [];
+    }
+}
+let solverMatrixBuf = new Float64Array(256);
+let solverRhsBuf = new Float64Array(32);
+let solverSolvedBuf = new Float64Array(32);
+let solverSolABuf = new Float64Array(32);
+let solverSolBBuf = new Float64Array(32);
+let solverPivColsBuf = new Int32Array(32);
+function ensureSolverScratch(dim) {
+    const matLen = dim * dim;
+    if (solverMatrixBuf.length < matLen) {
+        solverMatrixBuf = new Float64Array(Math.max(matLen, solverMatrixBuf.length * 2));
+    }
+    if (solverRhsBuf.length < dim) {
+        const nextCap = Math.max(dim, solverRhsBuf.length * 2);
+        solverRhsBuf = new Float64Array(nextCap);
+        solverSolvedBuf = new Float64Array(nextCap);
+        solverSolABuf = new Float64Array(nextCap);
+        solverSolBBuf = new Float64Array(nextCap);
+    }
+    return {
+        matrix: solverMatrixBuf,
+        rhs: solverRhsBuf,
+        solved: solverSolvedBuf,
+        solA: solverSolABuf,
+        solB: solverSolBBuf,
+    };
+}
 export function evaluateAnalogCircuit(project, circuitId, options = {}) {
+    return evaluateAnalogCircuitInternal(project, circuitId, options, 0);
+}
+function evaluateAnalogCircuitInternal(project, circuitId, options, contactResolveDepth) {
     const circuit = project.circuits[circuitId];
     const empty = {
         pinVoltages: new Map(),
@@ -2329,62 +2393,64 @@ export function evaluateAnalogCircuit(project, circuitId, options = {}) {
     for (let index = 1; index < groundKeys.length; index += 1)
         uf.union(groundKeys[0], groundKeys[index]);
     const groundRoot = uf.find(groundKeys[0]);
-    const rootToNode = new Map();
+    const rootByKey = new Map();
+    const rootDegree = new Map();
     for (const key of analogPinKeys) {
         const root = uf.find(key);
-        if (root === groundRoot || rootToNode.has(root))
+        rootByKey.set(key, root);
+        if (root === groundRoot)
             continue;
-        rootToNode.set(root, rootToNode.size);
+        rootDegree.set(root, (rootDegree.get(root) ?? 0) + 1);
     }
-    const nodeOfKey = (key) => {
-        const root = uf.find(key);
-        return root === groundRoot ? -1 : (rootToNode.get(root) ?? -1);
+    const orderedRoots = [...rootDegree.entries()].sort((a, b) => a[1] - b[1]);
+    const rootToNode = new Map();
+    for (let i = 0; i < orderedRoots.length; i += 1) {
+        rootToNode.set(orderedRoots[i][0], i);
+    }
+    const resolvedNodeByKey = new Map();
+    for (const [key, root] of rootByKey) {
+        resolvedNodeByKey.set(key, root === groundRoot ? -1 : (rootToNode.get(root) ?? -1));
+    }
+    const compPinNodes = new WeakMap();
+    const compPinConn = new WeakMap();
+    for (const component of analogComponents) {
+        const pNodes = Object.create(null);
+        const pConn = Object.create(null);
+        const pins = getAnalogPins(component.kind, component);
+        for (let i = 0; i < pins.length; i += 1) {
+            const pid = pins[i].id;
+            const key = `${component.id}:${pid}`;
+            pNodes[pid] = resolvedNodeByKey.get(key) ?? -1;
+            pConn[pid] = connectedPins.has(key);
+        }
+        compPinNodes.set(component, pNodes);
+        compPinConn.set(component, pConn);
+    }
+    const nodeOfKey = (key) => resolvedNodeByKey.get(key) ?? -1;
+    const nodeOf = (component, pinId) => {
+        const pNodes = compPinNodes.get(component);
+        if (pNodes !== undefined) {
+            const n = pNodes[pinId];
+            return n === undefined ? -1 : n;
+        }
+        return resolvedNodeByKey.get(pinKey(component, pinId)) ?? -1;
     };
-    const nodeOf = (component, pinId) => nodeOfKey(pinKey(component, pinId));
-    const pinConnected = (component, pinId) => connectedPins.has(pinKey(component, pinId));
+    const pinConnected = (component, pinId) => {
+        const pConn = compPinConn.get(component);
+        return pConn !== undefined ? pConn[pinId] === true : connectedPins.has(pinKey(component, pinId));
+    };
     const branchIndex = new Map();
+    const branchNamesByCompId = new Map();
     const addBranch = (name) => {
         if (!branchIndex.has(name))
             branchIndex.set(name, rootToNode.size + branchIndex.size);
     };
     for (const component of analogComponents) {
-        switch (component.kind) {
-            case "A_VDC":
-            case "A_VAC":
-            case "A_BATTERY":
-            case "A_PULSE_VOLTAGE_SOURCE":
-            case "A_PWM_SOURCE":
-            case "A_OP_AMP":
-            case "A_COMPARATOR":
-            case "A_VCVS":
-            case "A_INSTRUMENTATION_AMP":
-            case "A_VREG_FIXED":
-            case "A_LM317":
-            case "A_TIMER_555":
-            case "A_THERMOCOUPLE":
-            case "A_HALL_SENSOR":
-            case "A_PRESSURE_SENSOR":
-            case "A_CURRENT_SENSOR":
-            case "A_MICROPHONE":
-            case "A_AMMETER":
-            case "A_CURRENT_PROBE":
-            case "A_WATTMETER":
-                addBranch(component.id);
-                break;
-            case "A_MULTIMETER": {
-                const mode = resolveMultimeterMode(component.props);
-                if (mode === "IDC" || mode === "IAC")
-                    addBranch(component.id);
-                break;
-            }
-            case "A_FUNCTION_GEN":
-                addBranch(`${component.id}:P`);
-                addBranch(`${component.id}:N`);
-                break;
-            case "A_TRANSFORMER":
-                addBranch(`${component.id}:P`);
-                addBranch(`${component.id}:S`);
-                break;
+        const bNames = getComponentBranchNames(component);
+        if (bNames.length) {
+            branchNamesByCompId.set(component.id, bNames);
+            for (const bName of bNames)
+                addBranch(bName);
         }
     }
     const dimension = rootToNode.size + branchIndex.size;
@@ -2424,9 +2490,9 @@ export function evaluateAnalogCircuit(project, circuitId, options = {}) {
     if (errors.length > 0) {
         const pinVoltages = new Map();
         const nodeVoltages = new Map();
-        for (const key of analogPinKeys) {
+        for (const [key, root] of rootByKey) {
             pinVoltages.set(key, 0);
-            nodeVoltages.set(uf.find(key), 0);
+            nodeVoltages.set(root, 0);
         }
         const componentCurrents = new Map();
         const componentPowers = new Map();
@@ -2445,89 +2511,269 @@ export function evaluateAnalogCircuit(project, circuitId, options = {}) {
             converged: false,
         };
     }
-    const hasNonlinear = analogComponents.some((component) => isNonlinearAnalogKind(component.kind));
-    const maxIterations = hasNonlinear ? 80 : 1;
-    const matrix = new Float64Array(dimension * dimension);
-    const rhs = new Float64Array(dimension);
-    const solved = new Float64Array(dimension);
-    let solution = new Float64Array(dimension);
-    let nextSolution = new Float64Array(dimension);
+    for (const component of analogComponents) {
+        if (component.kind === "A_REED_SWITCH") {
+            component.state.closed = evalReedSwitchClosed(component);
+        }
+        else if (component.kind === "A_TILT_SWITCH") {
+            component.state.closed = evalTiltSwitchClosed(component);
+        }
+    }
+    const solution = new Float64Array(dimension);
     const diacLatched = new Set(analogComponents
         .filter((component) => component.kind === "A_DIAC" && component.state.latched === true)
         .map((component) => component.id));
-    let converged = false;
-    const previousVoltage = (component, pinId) => {
-        const node = nodeOf(component, pinId);
-        return node < 0 ? 0 : (solution[node] ?? 0);
-    };
-    for (let iteration = 0; iteration < maxIterations; iteration += 1) {
-        matrix.fill(0);
-        rhs.fill(0);
-        for (let node = 0; node < rootToNode.size; node += 1)
-            matrix[node * dimension + node] += 1e-12;
-        const context = {
-            circuit,
-            analogComponents,
-            pinKey,
-            nodeOf,
-            pinConnected,
-            previousVoltage,
-            branchIndex,
-            dimension,
-            matrix,
-            rhs,
-            dt,
-            time,
-            iteration,
-            integrationMethod,
-            digitalBitByNode,
-            diacLatched,
-            warnings,
+    let converged = true;
+    const nodeCount = rootToNode.size;
+    const runIslandSolve = (islComponents, islDrivers, islNodeCount, islDimension, islNodeOf, islNodeOfKey, islBranchIndex, islDigitalBits, outSolution) => {
+        if (islDimension === 0)
+            return { ok: true, converged: true };
+        const islHasNonlinear = islComponents.some((component) => isNonlinearAnalogKind(component.kind));
+        const islMaxIterations = islHasNonlinear ? 80 : 1;
+        const scratch = ensureSolverScratch(islDimension);
+        const matrix = scratch.matrix;
+        const rhs = scratch.rhs;
+        const solved = scratch.solved;
+        let curSol = scratch.solA;
+        let nxtSol = scratch.solB;
+        curSol.fill(0, 0, islDimension);
+        nxtSol.fill(0, 0, islDimension);
+        const matSize = islDimension * islDimension;
+        let islConverged = false;
+        const previousVoltage = (component, pinId) => {
+            const node = islNodeOf(component, pinId);
+            return node < 0 ? 0 : curSol[node];
         };
-        for (const component of analogComponents)
-            stampComponent(context, component);
-        for (const driver of digitalDrivers) {
-            const analogNode = nodeOfKey(driver.analogKey);
-            const val = options.digitalPinValues?.get(driver.digitalKey) ?? "Z";
-            if (val === 1 || val === 0) {
-                const targetV = val === 1 ? logicHighVoltage : logicLowVoltage;
-                const gOut = 1 / logicOutputResistance;
-                stampConductance(context, analogNode, -1, gOut);
-                stampCurrent(context, -1, analogNode, targetV * gOut);
+        for (let iteration = 0; iteration < islMaxIterations; iteration += 1) {
+            matrix.fill(0, 0, matSize);
+            rhs.fill(0, 0, islDimension);
+            for (let node = 0; node < islNodeCount; node += 1)
+                matrix[node * islDimension + node] += 1e-12;
+            const context = {
+                circuit,
+                analogComponents: islComponents,
+                pinKey,
+                nodeOf: islNodeOf,
+                pinConnected,
+                previousVoltage,
+                branchIndex: islBranchIndex,
+                dimension: islDimension,
+                matrix,
+                rhs,
+                dt,
+                time,
+                iteration,
+                integrationMethod,
+                digitalBitByNode: islDigitalBits,
+                diacLatched,
+                warnings,
+            };
+            for (let cIdx = 0; cIdx < islComponents.length; cIdx += 1) {
+                stampComponent(context, islComponents[cIdx]);
             }
-            else {
-                stampConductance(context, analogNode, -1, 1e-9);
+            for (let dIdx = 0; dIdx < islDrivers.length; dIdx += 1) {
+                const driver = islDrivers[dIdx];
+                const analogNode = islNodeOfKey(driver.analogKey);
+                const val = options.digitalPinValues?.get(driver.digitalKey) ?? "Z";
+                if (val === 1 || val === 0) {
+                    const targetV = val === 1 ? logicHighVoltage : logicLowVoltage;
+                    const gOut = 1 / logicOutputResistance;
+                    stampConductance(context, analogNode, -1, gOut);
+                    stampCurrent(context, -1, analogNode, targetV * gOut);
+                }
+                else {
+                    stampConductance(context, analogNode, -1, 1e-9);
+                }
+            }
+            const ok = solveLinearSystemFlat(matrix, rhs, islDimension, solved);
+            if (!ok) {
+                return { ok: false, converged: false };
+            }
+            if (!islHasNonlinear) {
+                for (let i = 0; i < islDimension; i += 1) {
+                    outSolution[i] = clampFinite(solved[i], -1e9, 1e9);
+                }
+                return { ok: true, converged: true };
+            }
+            const damping = iteration === 0 ? 1 : 0.7;
+            let maxDelta = 0;
+            for (let i = 0; i < islDimension; i += 1) {
+                const prev = curSol[i];
+                const next = clampFinite(prev + damping * (solved[i] - prev), -1e9, 1e9);
+                nxtSol[i] = next;
+                const delta = Math.abs(next - prev);
+                if (delta > maxDelta)
+                    maxDelta = delta;
+            }
+            const swap = curSol;
+            curSol = nxtSol;
+            nxtSol = swap;
+            if (maxDelta < 1e-7) {
+                islConverged = true;
+                break;
             }
         }
-        const ok = solveLinearSystemFlat(matrix, rhs, dimension, solved);
-        if (!ok) {
+        for (let i = 0; i < islDimension; i += 1) {
+            outSolution[i] = curSol[i];
+        }
+        return { ok: true, converged: islConverged };
+    };
+    // Partition into independent non-ground MNA islands when the circuit is larger than trivial size.
+    let solvedViaIslands = false;
+    if (dimension > 16 && nodeCount > 1) {
+        const ufParent = new Int32Array(nodeCount);
+        for (let i = 0; i < nodeCount; i += 1)
+            ufParent[i] = i;
+        const findNodeRoot = (x) => {
+            let r = x;
+            while (ufParent[r] !== r)
+                r = ufParent[r];
+            let cur = x;
+            while (cur !== r) {
+                const nxt = ufParent[cur];
+                ufParent[cur] = r;
+                cur = nxt;
+            }
+            return r;
+        };
+        const compAnchorNode = new Int32Array(analogComponents.length);
+        compAnchorNode.fill(-1);
+        for (let idx = 0; idx < analogComponents.length; idx += 1) {
+            const comp = analogComponents[idx];
+            if (comp.kind === "A_GND")
+                continue;
+            const pins = getAnalogPins(comp.kind, comp);
+            let first = -1;
+            for (let pIdx = 0; pIdx < pins.length; pIdx += 1) {
+                const n = nodeOf(comp, pins[pIdx].id);
+                if (n < 0)
+                    continue;
+                if (first < 0) {
+                    first = n;
+                }
+                else {
+                    const ra = findNodeRoot(first);
+                    const rb = findNodeRoot(n);
+                    if (ra !== rb)
+                        ufParent[rb] = ra;
+                }
+            }
+            compAnchorNode[idx] = first;
+        }
+        const rootToIsland = new Int32Array(nodeCount);
+        rootToIsland.fill(-1);
+        let islandCount = 0;
+        for (let n = 0; n < nodeCount; n += 1) {
+            const r = findNodeRoot(n);
+            if (rootToIsland[r] < 0)
+                rootToIsland[r] = islandCount++;
+        }
+        let groundedBranchCompCount = 0;
+        for (let idx = 0; idx < analogComponents.length; idx += 1) {
+            if (compAnchorNode[idx] < 0 && branchNamesByCompId.has(analogComponents[idx].id)) {
+                groundedBranchCompCount += 1;
+            }
+        }
+        if (islandCount + groundedBranchCompCount > 1) {
+            solvedViaIslands = true;
+            const totalIslands = islandCount + groundedBranchCompCount;
+            const islandNodes = Array.from({ length: totalIslands }, () => []);
+            const islandComps = Array.from({ length: totalIslands }, () => []);
+            const islandDrivers = Array.from({ length: totalIslands }, () => []);
+            for (let n = 0; n < nodeCount; n += 1) {
+                islandNodes[rootToIsland[findNodeRoot(n)]].push(n);
+            }
+            let extraIsl = islandCount;
+            for (let idx = 0; idx < analogComponents.length; idx += 1) {
+                const comp = analogComponents[idx];
+                if (comp.kind === "A_GND")
+                    continue;
+                const anchor = compAnchorNode[idx];
+                if (anchor >= 0) {
+                    islandComps[rootToIsland[findNodeRoot(anchor)]].push(comp);
+                }
+                else if (branchNamesByCompId.has(comp.id)) {
+                    islandComps[extraIsl++].push(comp);
+                }
+            }
+            for (const driver of digitalDrivers) {
+                const gNode = nodeOfKey(driver.analogKey);
+                if (gNode >= 0) {
+                    islandDrivers[rootToIsland[findNodeRoot(gNode)]].push(driver);
+                }
+            }
+            const globalToLocalNode = new Int32Array(nodeCount);
+            globalToLocalNode.fill(-1);
+            const localNodeOfKey = (key) => {
+                const gNode = resolvedNodeByKey.get(key) ?? -1;
+                return gNode < 0 ? -1 : globalToLocalNode[gNode];
+            };
+            const localNodeOf = (component, pinId) => {
+                const pNodes = compPinNodes.get(component);
+                const gNode = pNodes !== undefined ? (pNodes[pinId] ?? -1) : (resolvedNodeByKey.get(pinKey(component, pinId)) ?? -1);
+                return gNode < 0 ? -1 : globalToLocalNode[gNode];
+            };
+            let localOutBuf = new Float64Array(32);
+            for (let isl = 0; isl < totalIslands; isl += 1) {
+                const gNodes = islandNodes[isl];
+                const comps = islandComps[isl];
+                const drivers = islandDrivers[isl];
+                if (gNodes.length === 0 && comps.length === 0)
+                    continue;
+                for (let k = 0; k < gNodes.length; k += 1) {
+                    globalToLocalNode[gNodes[k]] = k;
+                }
+                const localBranchIndex = new Map();
+                const globalBranches = [];
+                for (let cIdx = 0; cIdx < comps.length; cIdx += 1) {
+                    const bNames = branchNamesByCompId.get(comps[cIdx].id);
+                    if (!bNames)
+                        continue;
+                    for (let bIdx = 0; bIdx < bNames.length; bIdx += 1) {
+                        const bName = bNames[bIdx];
+                        localBranchIndex.set(bName, gNodes.length + globalBranches.length);
+                        globalBranches.push(branchIndex.get(bName));
+                    }
+                }
+                const localDim = gNodes.length + globalBranches.length;
+                if (localDim === 0)
+                    continue;
+                const localDigitalBits = new Map();
+                if (digitalBitByNode.size > 0) {
+                    for (let k = 0; k < gNodes.length; k += 1) {
+                        const bit = digitalBitByNode.get(gNodes[k]);
+                        if (bit !== undefined)
+                            localDigitalBits.set(k, bit);
+                    }
+                }
+                if (localOutBuf.length < localDim) {
+                    localOutBuf = new Float64Array(Math.max(localDim, localOutBuf.length * 2));
+                }
+                const res = runIslandSolve(comps, drivers, gNodes.length, localDim, localNodeOf, localNodeOfKey, localBranchIndex, localDigitalBits, localOutBuf);
+                if (!res.ok) {
+                    errors.push("Аналогова система рівнянь вироджена або має конфлікт ідеальних джерел.");
+                    converged = false;
+                    break;
+                }
+                if (!res.converged)
+                    converged = false;
+                for (let k = 0; k < gNodes.length; k += 1) {
+                    solution[gNodes[k]] = localOutBuf[k];
+                }
+                for (let k = 0; k < globalBranches.length; k += 1) {
+                    solution[globalBranches[k]] = localOutBuf[gNodes.length + k];
+                }
+            }
+        }
+    }
+    if (!solvedViaIslands && dimension > 0) {
+        const res = runIslandSolve(analogComponents, digitalDrivers, nodeCount, dimension, nodeOf, nodeOfKey, branchIndex, digitalBitByNode, solution);
+        if (!res.ok) {
             errors.push("Аналогова система рівнянь вироджена або має конфлікт ідеальних джерел.");
             converged = false;
-            break;
         }
-        if (!hasNonlinear) {
-            for (let i = 0; i < dimension; i += 1) {
-                solution[i] = clampFinite(solved[i], -1e9, 1e9);
-            }
-            converged = true;
-            break;
-        }
-        const damping = iteration === 0 ? 1 : 0.7;
-        let maxDelta = 0;
-        for (let i = 0; i < dimension; i += 1) {
-            const prev = solution[i];
-            const next = clampFinite(prev + damping * (solved[i] - prev), -1e9, 1e9);
-            nextSolution[i] = next;
-            const delta = Math.abs(next - prev);
-            if (delta > maxDelta)
-                maxDelta = delta;
-        }
-        const swap = solution;
-        solution = nextSolution;
-        nextSolution = swap;
-        if (maxDelta < 1e-7) {
-            converged = true;
-            break;
+        else if (!res.converged) {
+            converged = false;
         }
     }
     if (!converged && !errors.length)
@@ -2549,14 +2795,34 @@ export function evaluateAnalogCircuit(project, circuitId, options = {}) {
     checkFloatingIslands(analogComponents, nodeOf, nodeOfKey, pinConnected, digitalDrivers, options.digitalPinValues, warnings);
     const pinVoltages = new Map();
     const nodeVoltages = new Map();
-    for (const key of analogPinKeys) {
-        const node = nodeOfKey(key);
+    for (const [key, root] of rootByKey) {
+        const node = resolvedNodeByKey.get(key) ?? -1;
         const rawVoltage = node < 0 ? 0 : (solution[node] ?? 0);
         const voltage = Number.isFinite(rawVoltage) ? rawVoltage : 0;
         if (!Number.isFinite(rawVoltage))
             nonFiniteDetected = true;
         pinVoltages.set(key, voltage);
-        nodeVoltages.set(uf.find(key), voltage);
+        nodeVoltages.set(root, voltage);
+    }
+    if (!errors.length && !nonFiniteDetected && !options.advanceState && contactResolveDepth < 3) {
+        let contactStateChanged = false;
+        for (const component of analogComponents) {
+            if (component.kind === "A_RELAY" || component.kind === "A_RELAY_SPDT") {
+                const nextEnergized = evalRelayEnergized(component, pinVoltages);
+                if (Boolean(component.state.energized) !== nextEnergized)
+                    contactStateChanged = true;
+                component.state.energized = nextEnergized;
+            }
+            else if (component.kind === "A_ANALOG_SWITCH") {
+                const nextClosed = evalAnalogSwitchClosed(component, pinVoltages);
+                if (Boolean(component.state.closed) !== nextClosed)
+                    contactStateChanged = true;
+                component.state.closed = nextClosed;
+            }
+        }
+        if (contactStateChanged) {
+            return evaluateAnalogCircuitInternal(project, circuitId, options, contactResolveDepth + 1);
+        }
     }
     const componentCurrents = new Map();
     const componentPowers = new Map();
@@ -2616,9 +2882,10 @@ export function evaluateAnalogCircuit(project, circuitId, options = {}) {
             }
             const operatingWarnings = validateAnalogOperatingPoint(component, safeResult, pinVoltages);
             warnings.push(...operatingWarnings);
+            component.state.overloaded = operatingWarnings.some((message) => message.includes("перевищ"));
+            updateInstantaneousVisualStates(component, safeResult, pinVoltages, time, pinConnected, nodeOf, digitalBitByNode);
             if (options.advanceState) {
-                component.state.overloaded = operatingWarnings.some((message) => message.includes("перевищ"));
-                updateAnalogState(component, safeResult, pinVoltages, dt, time, diacLatched, integrationMethod, pinConnected, nodeOf, digitalBitByNode);
+                updateAnalogState(component, safeResult, pinVoltages, dt, time, diacLatched, integrationMethod);
             }
         }
     }
@@ -2800,25 +3067,36 @@ function stampShockleyDiode(context, a, k, voltage, forwardHint, seriesResistanc
     stampConductance(context, a, k, conductance);
     stampCurrent(context, a, k, current - conductance * voltage);
 }
-function bjtCollectorCurrent(vce, vbe, component) {
+export function bjtCollectorCurrent(vce, vbe, component) {
     const ideality = Math.max(0.8, safeFinite(component.props.idealityFactor, 1.2));
     const vt = thermalVoltage(component);
     const nvt = Math.max(1e-6, ideality * vt);
-    const forwardHint = Math.max(0.1, safeFinite(component.props.baseEmitterVoltage, 0.65));
     let baseJunction;
     if (component.props.saturationCurrent !== undefined && component.props.saturationCurrent !== null && component.props.saturationCurrent !== "" && Number.isFinite(Number(component.props.saturationCurrent))) {
         const saturation = Math.max(1e-30, Number(component.props.saturationCurrent));
         baseJunction = saturation * (limitedExp(vbe / nvt) - 1);
     }
     else {
-        const expNegVf = Math.exp(clampFinite(-forwardHint / nvt, -60, -1e-9));
-        const scale = 0.001 / Math.max(1e-12, 1 - expNegVf);
-        baseJunction = scale * (Math.exp(clampFinite((vbe - forwardHint) / nvt, -60, 40)) - expNegVf);
+        // Ebers-Moll transport current = beta × (internal B-E junction current − internal B-C junction current),
+        // using exactly the junction models stamped for the B-E and B-C diodes (base-resistance drop excluded).
+        // Using the terminal VBE inflated the effective beta exponentially with base current, and the old
+        // |VCE| saturation factor let forward current flow C→E for VCE < 0 (non-passive solutions).
+        const num = (key, fallback) => clampFinite(safeFinite(component.props[key], fallback), -1e15, 1e15);
+        const beta = Math.max(1, num("beta", 100));
+        const junctionCurrent = (vj) => solveShockleyWithSeriesR(vj, num("baseEmitterVoltage", 0.65), Math.max(0.1, num("baseResistance", 25)), 1e9, num("idealityFactor", 1.2), 0.001 / beta, num("temperatureC", 25)).current
+            - clampFinite(vj, -1e9, 1e9) * 1e-9;
+        const transport = beta * (junctionCurrent(vbe) - junctionCurrent(vbe - vce));
+        const earlyVoltageEm = Math.max(1, Math.abs(safeFinite(component.props.earlyVoltage, 80)));
+        return transport * (1 + Math.max(0, vce) / earlyVoltageEm) + vce / Math.max(1e6, posValue(component.props.offResistance, 1e9, 1e6));
     }
     const earlyVoltage = Math.max(1, Math.abs(safeFinite(component.props.earlyVoltage, 80)));
     const forward = Math.max(0, baseJunction);
-    const saturationLimit = Math.max(0.02, Math.abs(vce) / Math.max(0.02, Math.abs(safeFinite(component.props.saturationVoltage, 0.2))));
-    return forward * Math.min(1, saturationLimit) * Math.max(0.2, 1 + Math.max(0, vce) / earlyVoltage) + vce / Math.max(1e6, posValue(component.props.offResistance, 1e9, 1e6));
+    // Transport current must vanish at VCE = 0 and reverse sign with VCE (never C→E when VCE < 0).
+    // tanh keeps the saturation knee smooth; for VCE < 0 the factor continues linearly (C1 at VCE = 0),
+    // i.e. a saturated transistor behaves as a small passive resistance, which keeps Newton stable.
+    const satX = clampFinite(vce / Math.max(0.02, Math.abs(safeFinite(component.props.saturationVoltage, 0.2))), -1e6, 40);
+    const saturationLimit = satX >= 0 ? Math.tanh(satX) : satX;
+    return forward * saturationLimit * Math.max(0.2, 1 + Math.max(0, vce) / earlyVoltage) + vce / Math.max(1e6, posValue(component.props.offResistance, 1e9, 1e6));
 }
 function mosfetChannelConductance(vgs, component, pChannel = false) {
     const transformedVgs = pChannel ? -vgs : vgs;
@@ -2831,9 +3109,14 @@ function mosfetChannelConductance(vgs, component, pChannel = false) {
     return 1 / offResistance + smooth / onResistance;
 }
 function mosfetCurrent(vds, vgs, component, pChannel = false) {
+    return vds * mosfetEffectiveConductance(vds, vgs, component, pChannel);
+}
+// Secant (large-signal) channel conductance including channel-length modulation, so that the
+// transient stamp and the reported current use the same I(VDS, VGS) law.
+function mosfetEffectiveConductance(vds, vgs, component, pChannel = false) {
     const conductance = mosfetChannelConductance(vgs, component, pChannel);
     const lambda = Math.max(0, safeFinite(component.props.channelLengthModulation, 0.01));
-    return vds * conductance * (1 + lambda * Math.abs(vds));
+    return conductance * (1 + lambda * Math.abs(vds));
 }
 function jfetChannelConductance(vgs, component, pChannel = false) {
     const transformedVgs = pChannel ? -vgs : vgs;
@@ -2844,9 +3127,12 @@ function jfetChannelConductance(vgs, component, pChannel = false) {
     return 1 / offResistance + factor * factor / onResistance;
 }
 function jfetCurrent(vds, vgs, component, pChannel = false) {
+    return vds * jfetEffectiveConductance(vds, vgs, component, pChannel);
+}
+function jfetEffectiveConductance(vds, vgs, component, pChannel = false) {
     const conductance = jfetChannelConductance(vgs, component, pChannel);
     const lambda = Math.max(0, safeFinite(component.props.channelLengthModulation, 0.01));
-    return vds * conductance * (1 + lambda * Math.abs(vds));
+    return conductance * (1 + lambda * Math.abs(vds));
 }
 function thermocoupleVoltage(component) {
     return (safeFinite(component.props.hotTemperatureC, 100) - safeFinite(component.props.coldTemperatureC, 25))
@@ -3454,14 +3740,14 @@ function stampComponent(context, component) {
         }
         case "A_NMOS": {
             const vgs = v("G") - v("S");
-            stampConductance(context, p("D"), p("S"), mosfetChannelConductance(vgs, component, false));
+            stampConductance(context, p("D"), p("S"), mosfetEffectiveConductance(v("D") - v("S"), vgs, component, false));
             stampShockleyDiode(context, p("S"), p("D"), v("S") - v("D"), num("bodyDiodeForwardVoltage", 0.75), posNum("bodyDiodeResistance", 0.5, 1e-6), 1e9, 1.8, 0.001, num("temperatureC", 25));
             stampResistance(context, p("G"), p("S"), Math.max(1e9, posNum("gateLeakageResistance", 1e12, 1e9)));
             return;
         }
         case "A_PMOS": {
             const vgs = v("G") - v("S");
-            stampConductance(context, p("D"), p("S"), mosfetChannelConductance(vgs, component, true));
+            stampConductance(context, p("D"), p("S"), mosfetEffectiveConductance(v("D") - v("S"), vgs, component, true));
             stampShockleyDiode(context, p("D"), p("S"), v("D") - v("S"), num("bodyDiodeForwardVoltage", 0.75), posNum("bodyDiodeResistance", 0.5, 1e-6), 1e9, 1.8, 0.001, num("temperatureC", 25));
             stampResistance(context, p("G"), p("S"), Math.max(1e9, posNum("gateLeakageResistance", 1e12, 1e9)));
             return;
@@ -3475,13 +3761,13 @@ function stampComponent(context, component) {
         }
         case "A_NJFET": {
             const vgs = v("G") - v("S");
-            stampConductance(context, p("D"), p("S"), jfetChannelConductance(vgs, component, false));
+            stampConductance(context, p("D"), p("S"), jfetEffectiveConductance(v("D") - v("S"), vgs, component, false));
             stampShockleyDiode(context, p("G"), p("S"), v("G") - v("S"), 0.65, 50, 1e9, 1.5, 0.0001, num("temperatureC", 25));
             return;
         }
         case "A_PJFET": {
             const vgs = v("G") - v("S");
-            stampConductance(context, p("D"), p("S"), jfetChannelConductance(vgs, component, true));
+            stampConductance(context, p("D"), p("S"), jfetEffectiveConductance(v("D") - v("S"), vgs, component, true));
             stampShockleyDiode(context, p("S"), p("G"), v("S") - v("G"), 0.65, 50, 1e9, 1.5, 0.0001, num("temperatureC", 25));
             return;
         }
@@ -3896,6 +4182,10 @@ function stampZener(context, a, k, voltage, forwardVoltage, zenerVoltage, onResi
 function solveLinearSystemFlat(matrix, rhs, n, out) {
     if (n === 0)
         return true;
+    if (solverPivColsBuf.length < n) {
+        solverPivColsBuf = new Int32Array(Math.max(n, solverPivColsBuf.length * 2));
+    }
+    const pivCols = solverPivColsBuf;
     for (let col = 0; col < n; col += 1) {
         let pivotRow = col;
         let maxAbs = Math.abs(matrix[col * n + col]);
@@ -3922,23 +4212,37 @@ function solveLinearSystemFlat(matrix, rhs, n, out) {
         }
         const colBase = col * n;
         const pivotVal = matrix[colBase + col];
+        let nnz = 0;
+        for (let c = col + 1; c < n; c += 1) {
+            if (matrix[colBase + c] !== 0) {
+                pivCols[nnz++] = c;
+            }
+        }
+        const pivRhs = rhs[col];
         for (let row = col + 1; row < n; row += 1) {
             const rowBase = row * n;
-            const factor = matrix[rowBase + col] / pivotVal;
+            const cell = matrix[rowBase + col];
+            if (cell === 0)
+                continue;
+            const factor = cell / pivotVal;
             if (Math.abs(factor) < 1e-24)
                 continue;
             matrix[rowBase + col] = 0;
-            for (let c = col + 1; c < n; c += 1) {
+            for (let k = 0; k < nnz; k += 1) {
+                const c = pivCols[k];
                 matrix[rowBase + c] -= factor * matrix[colBase + c];
             }
-            rhs[row] -= factor * rhs[col];
+            if (pivRhs !== 0)
+                rhs[row] -= factor * pivRhs;
         }
     }
     for (let row = n - 1; row >= 0; row -= 1) {
         const rowBase = row * n;
         let sum = rhs[row];
         for (let c = row + 1; c < n; c += 1) {
-            sum -= matrix[rowBase + c] * out[c];
+            const mrc = matrix[rowBase + c];
+            if (mrc !== 0)
+                sum -= mrc * out[c];
         }
         const value = sum / matrix[rowBase + row];
         if (!Number.isFinite(value))
@@ -4269,26 +4573,36 @@ function calculateComponentResult(component, pinVoltages, branchIndex, solution,
             break;
         }
         case "A_NPN":
-        case "A_DARLINGTON_NPN":
+        case "A_DARLINGTON_NPN": {
+            // Collector terminal current = transport current minus the B-C junction current stamped by the solver.
             voltage = v("C") - v("E");
-            current = bjtCollectorCurrent(voltage, v("B") - v("E"), component);
+            const beta = Math.max(1, num("beta", 100));
+            const bcCurrent = solveShockleyWithSeriesR(v("B") - v("C"), num("baseEmitterVoltage", 0.65), Math.max(0.1, num("baseResistance", 25)), 1e9, num("idealityFactor", 1.2), 0.001 / beta, num("temperatureC", 25)).current;
+            current = bjtCollectorCurrent(voltage, v("B") - v("E"), component) - bcCurrent;
             break;
+        }
         case "A_PNP":
-        case "A_DARLINGTON_PNP":
+        case "A_DARLINGTON_PNP": {
             voltage = v("C") - v("E");
-            current = -bjtCollectorCurrent(v("E") - v("C"), v("E") - v("B"), component);
+            const beta = Math.max(1, num("beta", 100));
+            const cbCurrent = solveShockleyWithSeriesR(v("C") - v("B"), num("baseEmitterVoltage", 0.65), Math.max(0.1, num("baseResistance", 25)), 1e9, num("idealityFactor", 1.2), 0.001 / beta, num("temperatureC", 25)).current;
+            current = -bjtCollectorCurrent(v("E") - v("C"), v("E") - v("B"), component) + cbCurrent;
             break;
+        }
         case "A_NMOS":
             voltage = v("D") - v("S");
-            current = mosfetCurrent(voltage, v("G") - v("S"), component, false);
+            current = mosfetCurrent(voltage, v("G") - v("S"), component, false)
+                - solveShockleyWithSeriesR(-voltage, num("bodyDiodeForwardVoltage", 0.75), posNum("bodyDiodeResistance", 0.5, 1e-6), 1e9, 1.8, 0.001, num("temperatureC", 25)).current;
             break;
         case "A_IGBT_N":
             voltage = v("C") - v("E");
-            current = voltage * mosfetChannelConductance(v("G") - v("E"), component, false);
+            current = voltage * mosfetChannelConductance(v("G") - v("E"), component, false)
+                - solveShockleyWithSeriesR(-voltage, num("bodyDiodeForwardVoltage", 1.1), posNum("bodyDiodeResistance", 0.4, 1e-6), 1e9, 1.8, 0.001, num("temperatureC", 25)).current;
             break;
         case "A_PMOS":
             voltage = v("D") - v("S");
-            current = mosfetCurrent(voltage, v("G") - v("S"), component, true);
+            current = mosfetCurrent(voltage, v("G") - v("S"), component, true)
+                + solveShockleyWithSeriesR(voltage, num("bodyDiodeForwardVoltage", 0.75), posNum("bodyDiodeResistance", 0.5, 1e-6), 1e9, 1.8, 0.001, num("temperatureC", 25)).current;
             break;
         case "A_NJFET":
             voltage = v("D") - v("S");
@@ -4533,7 +4847,31 @@ function diodeCurrent(component, voltage) {
     const dp = getShockleyDiodeParams(component);
     return solveShockleyWithSeriesR(voltage, dp.forwardVoltage, dp.onResistance, dp.offResistance, dp.idealityFactor, dp.referenceCurrent, dp.temperatureC).current;
 }
-function updateAnalogState(component, result, pinVoltages, dt, time, diacLatched, _integrationMethod, pinConnected, nodeOf, digitalBitByNode) {
+function evalReedSwitchClosed(component) {
+    const field = Math.abs(safeFinite(component.props.magneticFieldMilliTesla, 0));
+    const operate = Math.max(0, safeFinite(component.props.operateFieldMilliTesla, 5));
+    const release = Math.max(0, Math.min(operate, safeFinite(component.props.releaseFieldMilliTesla, 2)));
+    return component.state.closed === true ? field >= release : field >= operate;
+}
+function evalTiltSwitchClosed(component) {
+    const angle = Math.abs(safeFinite(component.props.angleDeg, 0));
+    const close = Math.max(0, safeFinite(component.props.closeAngleDeg, 30));
+    const hysteresis = Math.max(0, safeFinite(component.props.hysteresisDeg, 5));
+    return component.state.closed === true ? angle >= Math.max(0, close - hysteresis) : angle >= close;
+}
+function evalRelayEnergized(component, pinVoltages) {
+    const coil = Math.abs((pinVoltages.get(`${component.id}:COIL1`) ?? 0) - (pinVoltages.get(`${component.id}:COIL2`) ?? 0));
+    return component.state.energized === true
+        ? coil >= safeFinite(component.props.releaseVoltage, 2)
+        : coil >= safeFinite(component.props.operateVoltage, 5);
+}
+function evalAnalogSwitchClosed(component, pinVoltages) {
+    const control = (pinVoltages.get(`${component.id}:CTRL`) ?? 0) - (pinVoltages.get(`${component.id}:GND`) ?? 0);
+    const threshold = safeFinite(component.props.thresholdVoltage, 2.5);
+    const hysteresis = Math.max(0, safeFinite(component.props.hysteresis, 0.1));
+    return component.state.closed === true ? control >= threshold - hysteresis / 2 : control > threshold + hysteresis / 2;
+}
+function updateInstantaneousVisualStates(component, result, pinVoltages, time, pinConnected, nodeOf, digitalBitByNode) {
     const vPin = (id) => pinVoltages.get(`${component.id}:${id}`) ?? 0;
     switch (component.kind) {
         case "A_VOLTMETER":
@@ -4571,19 +4909,14 @@ function updateAnalogState(component, result, pinVoltages, dt, time, diacLatched
                 component.state.displayText = formatEngineering(result.current, "А");
             }
             else if (mode === "VAC" || mode === "IAC") {
-                const sample = mode === "VAC" ? result.voltage : result.current;
-                const nextCount = safeFinite(component.state.sampleCount, 0) + 1;
-                const alpha = Math.max(1 / Math.min(nextCount, 200), clampFinite(1 - Math.exp(-dt / 0.06), 0.005, 0.2));
-                const prevAccum = nextCount <= 1 ? sample * sample : safeFinite(component.state.rmsAccum, 0);
-                const nextAccum = prevAccum + alpha * (sample * sample - prevAccum);
-                const rms = Math.sqrt(Math.max(0, nextAccum));
                 const unit = mode === "VAC" ? "В" : "А";
-                component.state.rmsAccum = nextAccum;
-                component.state.sampleCount = nextCount;
-                component.state.displayValue = rms;
                 component.state.displayUnit = unit;
-                component.state.overload = false;
-                component.state.displayText = formatEngineering(rms, unit);
+                if (safeFinite(component.state.sampleCount, 0) <= 0) {
+                    const absSample = Math.abs(mode === "VAC" ? result.voltage : result.current);
+                    component.state.displayValue = absSample;
+                    component.state.overload = false;
+                    component.state.displayText = formatEngineering(absSample, unit);
+                }
             }
             else if (mode === "DB") {
                 const db = 20 * Math.log10(Math.max(1e-6, Math.abs(result.voltage) / 0.7746));
@@ -4619,27 +4952,14 @@ function updateAnalogState(component, result, pinVoltages, dt, time, diacLatched
             break;
         }
         case "A_WATTMETER": {
-            const vInst = result.voltage;
-            const iInst = result.current;
-            const pInst = vInst * iInst;
-            const nextCount = safeFinite(component.state.sampleCount, 0) + 1;
-            const alpha = Math.max(1 / Math.min(nextCount, 200), clampFinite(1 - Math.exp(-dt / 0.06), 0.005, 0.2));
-            const prevP = nextCount <= 1 ? pInst : safeFinite(component.state.avgPowerW, pInst);
-            const prevV2 = nextCount <= 1 ? vInst * vInst : safeFinite(component.state.vRmsAccum, vInst * vInst);
-            const prevI2 = nextCount <= 1 ? iInst * iInst : safeFinite(component.state.iRmsAccum, iInst * iInst);
-            const avgPowerW = prevP + alpha * (pInst - prevP);
-            const vRmsAccum = prevV2 + alpha * (vInst * vInst - prevV2);
-            const iRmsAccum = prevI2 + alpha * (iInst * iInst - prevI2);
-            const apparent = Math.sqrt(Math.max(0, vRmsAccum)) * Math.sqrt(Math.max(0, iRmsAccum));
-            const powerFactor = apparent > 1e-12 ? clampFinite(avgPowerW / apparent, -1, 1) : 1;
-            component.state.powerW = avgPowerW;
-            component.state.avgPowerW = avgPowerW;
-            component.state.voltageV = vInst;
-            component.state.currentA = iInst;
-            component.state.powerFactor = powerFactor;
-            component.state.vRmsAccum = vRmsAccum;
-            component.state.iRmsAccum = iRmsAccum;
-            component.state.sampleCount = nextCount;
+            const pInst = result.voltage * result.current;
+            component.state.voltageV = result.voltage;
+            component.state.currentA = result.current;
+            component.state.powerW = pInst;
+            component.state.displayValue = pInst;
+            if (safeFinite(component.state.sampleCount, 0) <= 0) {
+                component.state.powerFactor = 1;
+            }
             break;
         }
         case "A_BODE_PLOTTER": {
@@ -4675,6 +4995,121 @@ function updateAnalogState(component, result, pinVoltages, dt, time, diacLatched
             component.state.outputCurrent = result.current;
             break;
         }
+        case "A_OSCILLOSCOPE_2CH": {
+            component.state.lastA = (pinVoltages.get(`${component.id}:A+`) ?? 0) - (pinVoltages.get(`${component.id}:A-`) ?? 0);
+            component.state.lastB = (pinVoltages.get(`${component.id}:B+`) ?? 0) - (pinVoltages.get(`${component.id}:B-`) ?? 0);
+            component.state.lastExt = (pinVoltages.get(`${component.id}:EXT+`) ?? 0) - (pinVoltages.get(`${component.id}:EXT-`) ?? 0);
+            break;
+        }
+        case "A_PHOTODIODE":
+            component.state.photoCurrent = Math.abs(result.current);
+            break;
+        case "A_PHOTOTRANSISTOR":
+        case "A_PHOTO_DARLINGTON":
+            component.state.active = clampFinite(safeFinite(component.props.illumination, 0.5), 0, 1) >= clampFinite(safeFinite(component.props.lightThreshold, component.kind === "A_PHOTO_DARLINGTON" ? 0.02 : 0.1), 0, 1);
+            break;
+        case "A_OPTOCOUPLER":
+            component.state.active = result.current > 0.00005;
+            break;
+        case "A_LED":
+        case "A_IR_LED":
+        case "A_LASER_DIODE": {
+            const threshold = component.kind === "A_LASER_DIODE" ? Math.max(1e-6, safeFinite(component.props.thresholdCurrent, 0.025)) : 0.02;
+            const forwardCurrent = Math.max(0, result.current);
+            component.state.brightness = clampFinite(forwardCurrent / threshold, 0, 1.5);
+            component.state.emitting = component.kind === "A_LASER_DIODE" ? forwardCurrent >= threshold : forwardCurrent > 1e-6;
+            break;
+        }
+        case "A_LAMP":
+            component.state.brightness = clampFinite(Math.abs(result.power) / Math.max(1e-6, Math.abs(safeFinite(component.props.nominalPower, 10))), 0, 1.5);
+            break;
+        case "A_BUZZER":
+            component.state.active = Math.abs(result.voltage) >= Math.abs(safeFinite(component.props.nominalVoltage, 5)) * 0.5;
+            break;
+        case "A_SPEAKER":
+            component.state.level = clampFinite(Math.sqrt(Math.abs(result.power) / Math.max(1e-6, Math.abs(safeFinite(component.props.nominalPower, 1)))), 0, 1);
+            break;
+        case "A_REED_SWITCH":
+            component.state.closed = evalReedSwitchClosed(component);
+            break;
+        case "A_TILT_SWITCH":
+            component.state.closed = evalTiltSwitchClosed(component);
+            break;
+        case "A_RELAY":
+        case "A_RELAY_SPDT":
+            component.state.energized = evalRelayEnergized(component, pinVoltages);
+            break;
+        case "A_ANALOG_SWITCH":
+            component.state.closed = evalAnalogSwitchClosed(component, pinVoltages);
+            break;
+        case "A_DUAL_COLOR_LED": {
+            const k = pinVoltages.get(`${component.id}:K`) ?? 0;
+            const resistance = posValue(component.props.onResistance, 15, 1e-6);
+            const temp = safeFinite(component.props.temperatureC, 25);
+            const redCurrent = Math.max(0, solveShockleyWithSeriesR((pinVoltages.get(`${component.id}:R`) ?? 0) - k, Math.max(0.01, Math.abs(safeFinite(component.props.redForwardVoltage, 1.9))), resistance, 1e9, 2, 0.01, temp).current);
+            const greenCurrent = Math.max(0, solveShockleyWithSeriesR((pinVoltages.get(`${component.id}:G`) ?? 0) - k, Math.max(0.01, Math.abs(safeFinite(component.props.greenForwardVoltage, 2.2))), resistance, 1e9, 2, 0.01, temp).current);
+            component.state.redBrightness = clampFinite(redCurrent / 0.02, 0, 1);
+            component.state.greenBrightness = clampFinite(greenCurrent / 0.02, 0, 1);
+            break;
+        }
+        case "A_RGB_LED": {
+            const k = pinVoltages.get(`${component.id}:K`) ?? 0;
+            const resistance = posValue(component.props.onResistance, 15, 1e-6);
+            const temp = safeFinite(component.props.temperatureC, 25);
+            const channel = (pin, forward) => Math.max(0, solveShockleyWithSeriesR((pinVoltages.get(`${component.id}:${pin}`) ?? 0) - k, Math.max(0.01, Math.abs(forward)), resistance, 1e9, 2, 0.01, temp).current);
+            component.state.redBrightness = clampFinite(channel("R", safeFinite(component.props.redForwardVoltage, 1.9)) / 0.02, 0, 1);
+            component.state.greenBrightness = clampFinite(channel("G", safeFinite(component.props.greenForwardVoltage, 2.2)) / 0.02, 0, 1);
+            component.state.blueBrightness = clampFinite(channel("B", safeFinite(component.props.blueForwardVoltage, 3)) / 0.02, 0, 1);
+            break;
+        }
+    }
+}
+function updateAnalogState(component, result, pinVoltages, dt, time, diacLatched, _integrationMethod) {
+    switch (component.kind) {
+        case "A_MULTIMETER": {
+            const mode = resolveMultimeterMode(component.props);
+            if (mode === "VAC" || mode === "IAC") {
+                const sample = mode === "VAC" ? result.voltage : result.current;
+                const nextCount = safeFinite(component.state.sampleCount, 0) + 1;
+                const alpha = Math.max(1 / Math.min(nextCount, 200), clampFinite(1 - Math.exp(-dt / 0.06), 0.005, 0.2));
+                const prevAccum = nextCount <= 1 ? sample * sample : safeFinite(component.state.rmsAccum, 0);
+                const nextAccum = prevAccum + alpha * (sample * sample - prevAccum);
+                const rms = Math.sqrt(Math.max(0, nextAccum));
+                const unit = mode === "VAC" ? "В" : "А";
+                component.state.rmsAccum = nextAccum;
+                component.state.sampleCount = nextCount;
+                component.state.displayValue = rms;
+                component.state.displayUnit = unit;
+                component.state.overload = false;
+                component.state.displayText = formatEngineering(rms, unit);
+            }
+            break;
+        }
+        case "A_WATTMETER": {
+            const vInst = result.voltage;
+            const iInst = result.current;
+            const pInst = vInst * iInst;
+            const nextCount = safeFinite(component.state.sampleCount, 0) + 1;
+            const alpha = Math.max(1 / Math.min(nextCount, 200), clampFinite(1 - Math.exp(-dt / 0.06), 0.005, 0.2));
+            const prevP = nextCount <= 1 ? pInst : safeFinite(component.state.avgPowerW, pInst);
+            const prevV2 = nextCount <= 1 ? vInst * vInst : safeFinite(component.state.vRmsAccum, vInst * vInst);
+            const prevI2 = nextCount <= 1 ? iInst * iInst : safeFinite(component.state.iRmsAccum, iInst * iInst);
+            const avgPowerW = prevP + alpha * (pInst - prevP);
+            const vRmsAccum = prevV2 + alpha * (vInst * vInst - prevV2);
+            const iRmsAccum = prevI2 + alpha * (iInst * iInst - prevI2);
+            const apparent = Math.sqrt(Math.max(0, vRmsAccum)) * Math.sqrt(Math.max(0, iRmsAccum));
+            const powerFactor = apparent > 1e-12 ? clampFinite(avgPowerW / apparent, -1, 1) : 1;
+            component.state.powerW = avgPowerW;
+            component.state.displayValue = avgPowerW;
+            component.state.avgPowerW = avgPowerW;
+            component.state.voltageV = vInst;
+            component.state.currentA = iInst;
+            component.state.powerFactor = powerFactor;
+            component.state.vRmsAccum = vRmsAccum;
+            component.state.iRmsAccum = iRmsAccum;
+            component.state.sampleCount = nextCount;
+            break;
+        }
         case "A_FREQUENCY_METER": {
             const threshold = safeFinite(component.props.thresholdVoltage, 2.5);
             const hysteresis = Math.max(0, safeFinite(component.props.hysteresis, 0.1));
@@ -4696,12 +5131,6 @@ function updateAnalogState(component, result, pinVoltages, dt, time, diacLatched
             if (Number.isFinite(last) && time - last > Math.max(0.1, safeFinite(component.props.timeoutSeconds, 2)))
                 component.state.frequencyHz = 0;
             component.state.previousInput = input;
-            break;
-        }
-        case "A_OSCILLOSCOPE_2CH": {
-            component.state.lastA = (pinVoltages.get(`${component.id}:A+`) ?? 0) - (pinVoltages.get(`${component.id}:A-`) ?? 0);
-            component.state.lastB = (pinVoltages.get(`${component.id}:B+`) ?? 0) - (pinVoltages.get(`${component.id}:B-`) ?? 0);
-            component.state.lastExt = (pinVoltages.get(`${component.id}:EXT+`) ?? 0) - (pinVoltages.get(`${component.id}:EXT-`) ?? 0);
             break;
         }
         case "A_CAPACITOR":
@@ -4765,34 +5194,6 @@ function updateAnalogState(component, result, pinVoltages, dt, time, diacLatched
             component.state.latched = triggered || (component.state.latched === true && Math.abs(result.current) >= Math.max(0, safeFinite(component.props.holdingCurrent, 0.005)));
             break;
         }
-        case "A_PHOTODIODE":
-            component.state.photoCurrent = Math.abs(result.current);
-            break;
-        case "A_PHOTOTRANSISTOR":
-        case "A_PHOTO_DARLINGTON":
-            component.state.active = clampFinite(safeFinite(component.props.illumination, 0.5), 0, 1) >= clampFinite(safeFinite(component.props.lightThreshold, component.kind === "A_PHOTO_DARLINGTON" ? 0.02 : 0.1), 0, 1);
-            break;
-        case "A_OPTOCOUPLER":
-            component.state.active = result.current > 0.00005;
-            break;
-        case "A_LED":
-        case "A_IR_LED":
-        case "A_LASER_DIODE": {
-            const threshold = component.kind === "A_LASER_DIODE" ? Math.max(1e-6, safeFinite(component.props.thresholdCurrent, 0.025)) : 0.02;
-            const forwardCurrent = Math.max(0, result.current);
-            component.state.brightness = clampFinite(forwardCurrent / threshold, 0, 1.5);
-            component.state.emitting = component.kind === "A_LASER_DIODE" ? forwardCurrent >= threshold : forwardCurrent > 1e-6;
-            break;
-        }
-        case "A_LAMP":
-            component.state.brightness = clampFinite(Math.abs(result.power) / Math.max(1e-6, Math.abs(safeFinite(component.props.nominalPower, 10))), 0, 1.5);
-            break;
-        case "A_BUZZER":
-            component.state.active = Math.abs(result.voltage) >= Math.abs(safeFinite(component.props.nominalVoltage, 5)) * 0.5;
-            break;
-        case "A_SPEAKER":
-            component.state.level = clampFinite(Math.sqrt(Math.abs(result.power) / Math.max(1e-6, Math.abs(safeFinite(component.props.nominalPower, 1)))), 0, 1);
-            break;
         case "A_DC_MOTOR":
         case "A_DC_FAN": {
             const rpm = safeFinite(component.state.speedRpm, 0);
@@ -4831,36 +5232,6 @@ function updateAnalogState(component, result, pinVoltages, dt, time, diacLatched
             component.state.overTemperature = Number(component.state.temperatureC) > safeFinite(component.props.maxTemperatureC, 250);
             break;
         }
-        case "A_REED_SWITCH": {
-            const field = Math.abs(safeFinite(component.props.magneticFieldMilliTesla, 0));
-            const operate = Math.max(0, safeFinite(component.props.operateFieldMilliTesla, 5));
-            const release = Math.max(0, Math.min(operate, safeFinite(component.props.releaseFieldMilliTesla, 2)));
-            component.state.closed = component.state.closed === true ? field >= release : field >= operate;
-            break;
-        }
-        case "A_TILT_SWITCH": {
-            const angle = Math.abs(safeFinite(component.props.angleDeg, 0));
-            const close = Math.max(0, safeFinite(component.props.closeAngleDeg, 30));
-            const hysteresis = Math.max(0, safeFinite(component.props.hysteresisDeg, 5));
-            component.state.closed = component.state.closed === true ? angle >= Math.max(0, close - hysteresis) : angle >= close;
-            break;
-        }
-        case "A_RELAY":
-        case "A_RELAY_SPDT": {
-            const coil = Math.abs((pinVoltages.get(`${component.id}:COIL1`) ?? 0) - (pinVoltages.get(`${component.id}:COIL2`) ?? 0));
-            const energized = component.state.energized === true
-                ? coil >= safeFinite(component.props.releaseVoltage, 2)
-                : coil >= safeFinite(component.props.operateVoltage, 5);
-            component.state.energized = energized;
-            break;
-        }
-        case "A_ANALOG_SWITCH": {
-            const control = (pinVoltages.get(`${component.id}:CTRL`) ?? 0) - (pinVoltages.get(`${component.id}:GND`) ?? 0);
-            const threshold = safeFinite(component.props.thresholdVoltage, 2.5);
-            const hysteresis = Math.max(0, safeFinite(component.props.hysteresis, 0.1));
-            component.state.closed = component.state.closed === true ? control >= threshold - hysteresis / 2 : control > threshold + hysteresis / 2;
-            break;
-        }
         case "A_TIMER_555": {
             const gnd = pinVoltages.get(`${component.id}:GND`) ?? 0;
             const vcc = Math.max(0, (pinVoltages.get(`${component.id}:VCC`) ?? 0) - gnd);
@@ -4886,26 +5257,6 @@ function updateAnalogState(component, result, pinVoltages, dt, time, diacLatched
             component.state.lastCurrent = capacitance * (result.voltage - previousVoltage) / dt;
             component.state.previousVoltage = result.voltage;
             component.state.previousForce = safeFinite(component.props.forceNewton, 0);
-            break;
-        }
-        case "A_DUAL_COLOR_LED": {
-            const k = pinVoltages.get(`${component.id}:K`) ?? 0;
-            const resistance = posValue(component.props.onResistance, 15, 1e-6);
-            const temp = safeFinite(component.props.temperatureC, 25);
-            const redCurrent = Math.max(0, solveShockleyWithSeriesR((pinVoltages.get(`${component.id}:R`) ?? 0) - k, Math.max(0.01, Math.abs(safeFinite(component.props.redForwardVoltage, 1.9))), resistance, 1e9, 2, 0.01, temp).current);
-            const greenCurrent = Math.max(0, solveShockleyWithSeriesR((pinVoltages.get(`${component.id}:G`) ?? 0) - k, Math.max(0.01, Math.abs(safeFinite(component.props.greenForwardVoltage, 2.2))), resistance, 1e9, 2, 0.01, temp).current);
-            component.state.redBrightness = clampFinite(redCurrent / 0.02, 0, 1);
-            component.state.greenBrightness = clampFinite(greenCurrent / 0.02, 0, 1);
-            break;
-        }
-        case "A_RGB_LED": {
-            const k = pinVoltages.get(`${component.id}:K`) ?? 0;
-            const resistance = posValue(component.props.onResistance, 15, 1e-6);
-            const temp = safeFinite(component.props.temperatureC, 25);
-            const channel = (pin, forward) => Math.max(0, solveShockleyWithSeriesR((pinVoltages.get(`${component.id}:${pin}`) ?? 0) - k, Math.max(0.01, Math.abs(forward)), resistance, 1e9, 2, 0.01, temp).current);
-            component.state.redBrightness = clampFinite(channel("R", safeFinite(component.props.redForwardVoltage, 1.9)) / 0.02, 0, 1);
-            component.state.greenBrightness = clampFinite(channel("G", safeFinite(component.props.greenForwardVoltage, 2.2)) / 0.02, 0, 1);
-            component.state.blueBrightness = clampFinite(channel("B", safeFinite(component.props.blueForwardVoltage, 3)) / 0.02, 0, 1);
             break;
         }
         case "A_VREG_FIXED":

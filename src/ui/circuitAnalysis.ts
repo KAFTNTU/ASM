@@ -1,4 +1,5 @@
 import {
+  bjtCollectorCurrent,
   evaluateAnalogCircuit,
   formatAnalogPrimaryValue,
   formatEngineering,
@@ -11,6 +12,7 @@ import {
   COMPONENT_LIBRARY,
   cloneProject,
   getComponentPins,
+  isFreeWireEndpoint,
   type CircuitDefinition,
   type LogicComponent,
   type LogicProject,
@@ -237,6 +239,39 @@ function formatSpiceValue(value: number): string {
   return `${rounded}${suffix}`;
 }
 
+// The transient engine clamps dt to <= 1 s and models C / L with backward-Euler
+// companions (G = C/dt, G = dt/L). A single dt = 1 s solve is therefore NOT a DC
+// solution (e.g. 1 MΩ + 1 µF behaves like a 1 MΩ/1 MΩ divider). For DC analyses
+// we operate on a private clone and make capacitors open / inductors short.
+const DC_OPEN_CAPACITANCE = 1e-15;
+const DC_SHORT_INDUCTANCE = 1e-6;
+
+function applyDcSteadyStateOverrides(circuit: CircuitDefinition): void {
+  for (const component of circuit.components) {
+    switch (String(component.kind)) {
+      case "A_CAPACITOR":
+      case "A_ELECTROLYTIC_CAPACITOR":
+      case "A_VARIABLE_CAPACITOR":
+      case "A_PIEZO":
+        component.props.capacitance = DC_OPEN_CAPACITANCE;
+        break;
+      case "A_VARACTOR":
+        component.props.zeroBiasCapacitance = DC_OPEN_CAPACITANCE;
+        break;
+      case "A_INDUCTOR":
+      case "A_VARIABLE_INDUCTOR":
+      case "A_FERRITE_BEAD":
+      case "A_SOLENOID": {
+        const ind = safeFinite(component.props.inductance, DC_SHORT_INDUCTANCE);
+        component.props.inductance = ind > 0 ? Math.min(ind, DC_SHORT_INDUCTANCE) : DC_SHORT_INDUCTANCE;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
 function componentDisplayLabel(component: LogicComponent): string {
   const trimmed = component.label?.trim();
   return trimmed || String(component.kind);
@@ -305,6 +340,7 @@ function buildAnalogNetlist(circuit: CircuitDefinition): AnalogNetlist {
   for (const wire of circuit.wires) {
     // Only routed physical wires belong to the electrical netlist.
     if (wire.mode === "air") continue;
+    if (isFreeWireEndpoint(wire.from) || isFreeWireEndpoint(wire.to)) continue;
     const fromKey = pinKey(wire.from.componentId, wire.from.pinId);
     const toKey = pinKey(wire.to.componentId, wire.to.pinId);
     if (!analogPinKeys.has(fromKey) || !analogPinKeys.has(toKey)) continue;
@@ -678,32 +714,6 @@ function shockleySmallSignalConductance(
   return clamp(gEff + gLeak, 1e-12, 1e6);
 }
 
-function bjtCollectorCurrentModel(vce: number, vbe: number, component: LogicComponent): number {
-  const ideality = Math.max(0.8, safeFinite(component.props.idealityFactor, 1.2));
-  const tempC = clamp(safeFinite(component.props.temperatureC, 25), -200, 1000);
-  const nvt = Math.max(1e-6, ideality * BOLTZMANN_OVER_Q * (tempC + 273.15));
-  const forwardHint = Math.max(0.1, safeFinite(component.props.baseEmitterVoltage, 0.65));
-  let baseJunction: number;
-  if (
-    component.props.saturationCurrent !== undefined &&
-    component.props.saturationCurrent !== "" &&
-    Number.isFinite(Number(component.props.saturationCurrent))
-  ) {
-    const isat = Math.max(1e-30, Number(component.props.saturationCurrent));
-    baseJunction = isat * (Math.exp(clamp(vbe / nvt, -60, 40)) - 1);
-  } else {
-    const expNegVf = Math.exp(clamp(-forwardHint / nvt, -60, -1e-9));
-    const scale = 0.001 / Math.max(1e-12, 1 - expNegVf);
-    baseJunction = scale * (Math.exp(clamp((vbe - forwardHint) / nvt, -60, 40)) - expNegVf);
-  }
-  const earlyV = Math.max(1, Math.abs(safeFinite(component.props.earlyVoltage, 80)));
-  const satV = Math.max(0.02, Math.abs(safeFinite(component.props.saturationVoltage, 0.2)));
-  const forward = Math.max(0, baseJunction);
-  const satLimit = Math.max(0.02, Math.abs(vce) / satV);
-  const offR = Math.max(1e6, posProp(component.props, "offResistance", 1e9, 1e6));
-  return forward * Math.min(1, satLimit) * Math.max(0.2, 1 + Math.max(0, vce) / earlyV) + vce / offR;
-}
-
 function mosfetCurrentModel(vds: number, vgs: number, component: LogicComponent, pChannel: boolean): number {
   const transformedVgs = pChannel ? -vgs : vgs;
   const threshold = Math.abs(safeFinite(component.props.thresholdVoltage, pChannel ? -2 : 2));
@@ -880,7 +890,10 @@ export function runAcFrequencySweep(
   // Step 2: Run DC operating point to linearize nonlinear semiconductors around DC bias.
   let dcPinVoltages = new Map<string, number>();
   if (groundKeys.length > 0) {
-    const dcEval: AnalogEvaluationResult = evaluateAnalogCircuit(cloned, circuitId, {
+    // Separate clone: the AC stamps below must still see the real C / L values.
+    const dcProject = cloneProject(cloned);
+    applyDcSteadyStateOverrides(dcProject.circuits[circuitId]);
+    const dcEval: AnalogEvaluationResult = evaluateAnalogCircuit(dcProject, circuitId, {
       dtSeconds: 1,
       timeSeconds: 0,
       advanceState: false,
@@ -1694,14 +1707,12 @@ export function runAcFrequencySweep(
 
           const gbe = shockleySmallSignalConductance(vbe, vf, rb, 1e9, ideality, 0.001 / beta, tempC);
           const gbc = shockleySmallSignalConductance(vbc, vf, rb, 1e9, ideality, 0.001 / beta, tempC);
-          const dv = 1e-4;
-          const gm = Math.max(
-            0,
-            (bjtCollectorCurrentModel(vce, vbe + dv, component) - bjtCollectorCurrentModel(vce, vbe - dv, component)) / (2 * dv),
-          );
+          const dvbe = Math.max(1e-5, Math.abs(vbe) * 1e-5);
+          const dvce = Math.max(1e-5, Math.abs(vce) * 1e-5);
+          const gm = (bjtCollectorCurrent(vce, vbe + dvbe, component) - bjtCollectorCurrent(vce, vbe - dvbe, component)) / (2 * dvbe);
           const go = Math.max(
-            1e-9,
-            (bjtCollectorCurrentModel(vce + dv, vbe, component) - bjtCollectorCurrentModel(vce - dv, vbe, component)) / (2 * dv),
+            1e-12,
+            (bjtCollectorCurrent(vce + dvce, vbe, component) - bjtCollectorCurrent(vce - dvce, vbe, component)) / (2 * dvce),
           );
           const cPi = Math.max(0, safeFinite(props.baseEmitterCapacitance, 0));
           const cMu = Math.max(0, safeFinite(props.baseCollectorCapacitance, 0));
@@ -2233,6 +2244,7 @@ export function runDcSweep(
       if ("blown" in comp.state) comp.state.blown = false;
       if ("latched" in comp.state) comp.state.latched = false;
     }
+    applyDcSteadyStateOverrides(circuit);
 
     const evalRes = evaluateAnalogCircuit(cloned, circuitId, {
       dtSeconds: 1,
@@ -2363,6 +2375,7 @@ export function computeDcOperatingPoint(
     };
   }
 
+  applyDcSteadyStateOverrides(circuit);
   const evalRes = evaluateAnalogCircuit(cloned, circuitId, {
     dtSeconds: 1,
     timeSeconds: 0,
@@ -2600,6 +2613,7 @@ export function exportNetlistText(project: LogicProject, circuitId: string): str
 
   for (const wire of circuit.wires) {
     if (wire.mode === "air") continue;
+    if (isFreeWireEndpoint(wire.from) || isFreeWireEndpoint(wire.to)) continue;
     const fromKey = pinKey(wire.from.componentId, wire.from.pinId);
     const toKey = pinKey(wire.to.componentId, wire.to.pinId);
     uf.union(fromKey, toKey);

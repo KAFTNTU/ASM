@@ -26,8 +26,8 @@ ok(editor.includes('matchingItems.map((item)'), 'component list contains only ac
 ok(editor.includes('code === "KeyZ"') && editor.includes('code === "KeyC"') && editor.includes('code === "KeyV"') && editor.includes('code === "KeyX"') && editor.includes('code === "KeyR"'), 'shortcuts use physical key codes and work with Ukrainian layout');
 ok(editor.includes('window.addEventListener("keydown", onKeyDown, true)'), 'shortcuts are captured at editor window level');
 ok(editor.includes('event.button === 1 || (event.button === 0 && spacePressed)'), 'canvas pans only with middle button or Space+drag');
-ok(editor.includes('updateWirePreview();\n      if (!wireFramePending)'), 'wire preview updates immediately on pointer movement');
-ok(editor.includes('updatePlacementPreviewDom();\n      return;'), 'placement preview moves without a full-canvas redraw');
+ok(/updateWirePreview\(\);\s*if \(!wireFramePending\)\s*\{[\s\S]*?requestAnimationFrame/.test(editor), 'wire preview updates immediately while status refresh is coalesced into an animation frame');
+ok(/updatePlacementPreviewDom\(\);\s*return;/.test(editor), 'placement preview moves without a full-canvas redraw');
 ok(editor.includes('svg.classList.toggle("placementMode", isComponentTool(tool))'), 'placement mode has an explicit cursor/state class');
 ok(css.includes('.logicComponentBrowserCenter') && css.includes('.logicComponentBrowserPreview'), 'component browser has dedicated compact layout and preview');
 

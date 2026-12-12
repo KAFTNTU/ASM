@@ -1335,8 +1335,9 @@ static uint8_t xchd_a_indir_rx(struct em8051 *aCPU)
 {
     uint8_t address = INDIR_RX_ADDRESS;
     uint8_t value = read_mem_indir(aCPU, address);
-    ACC = (ACC & 0xf0) | (value & 0x0f);
-    value = (value & 0xf0) | (ACC & 0x0f);
+    uint8_t acc = ACC;
+    ACC = (acc & 0xf0) | (value & 0x0f);
+    value = (value & 0xf0) | (acc & 0x0f);
     write_mem_indir(aCPU, address, value);
     PC++;
     return 0;

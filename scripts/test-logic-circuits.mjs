@@ -4,6 +4,7 @@ import {
   createComponent,
   createCustomChip,
   evaluateCircuit,
+  resetLogicProjectInstanceStates,
   stepLogicProject,
   createBoardLogicAdapter,
   expandBuiltinComponent,
@@ -245,6 +246,42 @@ for (const [code, expected] of [[0b000, 0], [0b001, 1], [0b011, 2], [0b111, 3]])
   eq(pin(evaluateCircuit(project, root.id), led, 'in'), 1, 'nested custom chip evaluates');
   swB.state.value = 0;
   eq(pin(evaluateCircuit(project, root.id), led, 'in'), 0, 'nested custom chip updates');
+}
+
+// CUSTOM instances start independently and Reset clears saved per-instance state.
+{
+  const project = createEmptyLogicProject();
+  const root = project.circuits[project.rootCircuitId];
+  const a = createCustomChip(project, root.id, 'LATCH', 1, 1, 300, 100);
+  const b = add(root, 'CUSTOM', 'LATCH copy');
+  b.subcircuitId = a.subcircuitId;
+  const nested = project.circuits[a.subcircuitId];
+  const input = nested.components.find((item) => item.kind === 'PORT_IN');
+  const output = nested.components.find((item) => item.kind === 'PORT_OUT');
+  const ff = add(nested, 'DFF');
+  connect(nested, input, 'out', ff, 'clk');
+  connect(nested, add(nested, 'CONST1'), 'out', ff, 'd');
+  connect(nested, add(nested, 'CONST0'), 'out', ff, 'reset');
+  connect(nested, ff, 'q', output, 'in');
+  const clk = add(root, 'SWITCH', 'A clock');
+  connect(root, clk, 'out', a, 'in0');
+  connect(root, add(root, 'CONST0'), 'out', b, 'in0');
+
+  clk.state.value = 1;
+  let result = stepLogicProject(project, root.id);
+  eq(pin(result, a, 'out0'), 1, 'first CUSTOM instance captures D');
+  eq(pin(result, b, 'out0'), 0, 'fresh CUSTOM instance does not inherit previous instance state');
+
+  clk.state.value = 0;
+  result = stepLogicProject(project, root.id);
+  eq(pin(result, a, 'out0'), 1, 'first CUSTOM instance preserves its own Q');
+  eq(ff.state.q, 0, 'definition mirrors the last instance, already at reset value');
+  ff.state.q = 0;
+  ff.state.prevClock = 0;
+  resetLogicProjectInstanceStates(project);
+  result = evaluateCircuit(project, root.id);
+  eq(pin(result, a, 'out0'), 0, 'Reset clears saved Q even if definition already matched reset');
+  eq(pin(result, b, 'out0'), 0, 'Reset clears all copies');
 }
 
 // D flip-flop and 4-bit counter update only on rising edges.
