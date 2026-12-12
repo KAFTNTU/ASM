@@ -10,7 +10,7 @@ import {
   type AnalogControlDefinition,
 } from "./analogCircuit";
 import { resolveStatefulAnalogSymbol } from "./statefulSymbolGeometry";
-import { createPerfPanel, perfMeasure } from "./perfMonitor";
+import { perfMeasure } from "./perfMonitor";
 import {
   alignManualBendsToPins,
   assignDistinctNetWireColors,
@@ -929,10 +929,6 @@ export function createLogicEditor(options: LogicEditorOptions): LogicEditorHandl
   exampleBanner.addEventListener("pointerdown", (event) => event.stopPropagation());
   exampleBanner.addEventListener("wheel", (event) => event.stopPropagation(), { passive: true });
   canvasArea.appendChild(exampleBanner);
-  const perfPanel = createPerfPanel(canvasArea, () => ({
-    components: currentCircuit().components.length,
-    wires: currentCircuit().wires.length,
-  }));
 
   const inspectorDrawer = div("logicInspectorDrawer hidden");
   inspectorDrawer.addEventListener("pointerdown", (event) => event.stopPropagation());
@@ -2108,7 +2104,6 @@ export function createLogicEditor(options: LogicEditorOptions): LogicEditorHandl
     open = true;
     document.documentElement.classList.add("logicEditorScrollLock");
     modal.classList.remove("hidden");
-    perfPanel.setEditorOpen(true);
     lastEvalTimestamp = performance.now();
     lastClockTime = lastEvalTimestamp;
     renderAll();
@@ -2121,7 +2116,6 @@ export function createLogicEditor(options: LogicEditorOptions): LogicEditorHandl
 
   function closeEditor(): void {
     open = false;
-    perfPanel.setEditorOpen(false);
     document.documentElement.classList.remove("logicEditorScrollLock");
     modal.classList.add("hidden");
     pendingWire = null;
@@ -2165,7 +2159,6 @@ export function createLogicEditor(options: LogicEditorOptions): LogicEditorHandl
     window.removeEventListener("beforeunload", onBeforeUnload);
     document.removeEventListener("click", onDocumentClick);
     document.removeEventListener("fullscreenchange", onFullscreenChange);
-    perfPanel.destroy();
     winMgr.destroy();
     adapter.releaseAll();
     modal.remove();
@@ -8812,8 +8805,6 @@ export function createLogicEditor(options: LogicEditorOptions): LogicEditorHandl
     const code = event.code;
     if (modifier && code === "KeyC" && !editingText) {
       event.preventDefault(); copySelection();
-    } else if (event.key === "F9") {
-      event.preventDefault(); perfPanel.toggle();
     } else if (modifier && code === "KeyV" && !editingText) {
       event.preventDefault(); if (!event.repeat && !floatingPaste) pasteSelection();
     } else if (modifier && code === "KeyX" && !editingText) {

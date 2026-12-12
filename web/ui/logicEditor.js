@@ -1,6 +1,6 @@
 import { analogReferencePrefix, circuitNeedsContinuousAnalogStep, evaluateAnalogCircuit, formatAnalogPrimaryValue, formatEngineering, getAnalogDefinition, isAnalogKind, } from "./analogCircuit.js";
 import { resolveStatefulAnalogSymbol } from "./statefulSymbolGeometry.js";
-import { createPerfPanel, perfMeasure } from "./perfMonitor.js";
+import { perfMeasure } from "./perfMonitor.js";
 import { alignManualBendsToPins, assignDistinctNetWireColors, buildOrthogonalPathWithHops, captureNetWireMembership, computeWireNetIds, defaultWireBendPoints, detectWireCrossingsAndJunctions, findNearestWireSegmentHit, isAutoDefaultBendPoints, orthogonalPathFromPoints, orthogonalRoutePoints, parseEngineeringValue, pinExitDirectionFromBounds, routeCornerHandles, routeLiveWirePreview, routeWireWithPinDirections, simplifyOrthogonalPolyline, snapToGrid, stabilizeCircuitNetWireColors, STANDARD_GRID_UNITS, } from "./circuitGeometry.js";
 import { formatGridStepOption, formatThemeLabel, getBilingualSearchTerms, getEditorLang, setEditorLang, toggleEditorLang, tr, translateCategoryName, translateComponentDescription, translateComponentTitle, translateFamilyLabel, translateGroupLabel, } from "./editorI18n.js";
 import { buildBomRows, computeDcOperatingPoint, exportNetlistText, runAcFrequencySweep, runDcSweep, } from "./circuitAnalysis.js";
@@ -605,10 +605,6 @@ export function createLogicEditor(options) {
     exampleBanner.addEventListener("pointerdown", (event) => event.stopPropagation());
     exampleBanner.addEventListener("wheel", (event) => event.stopPropagation(), { passive: true });
     canvasArea.appendChild(exampleBanner);
-    const perfPanel = createPerfPanel(canvasArea, () => ({
-        components: currentCircuit().components.length,
-        wires: currentCircuit().wires.length,
-    }));
     const inspectorDrawer = div("logicInspectorDrawer hidden");
     inspectorDrawer.addEventListener("pointerdown", (event) => event.stopPropagation());
     inspectorDrawer.addEventListener("wheel", (event) => event.stopPropagation(), { passive: true });
@@ -1735,7 +1731,6 @@ export function createLogicEditor(options) {
         open = true;
         document.documentElement.classList.add("logicEditorScrollLock");
         modal.classList.remove("hidden");
-        perfPanel.setEditorOpen(true);
         lastEvalTimestamp = performance.now();
         lastClockTime = lastEvalTimestamp;
         renderAll();
@@ -1747,7 +1742,6 @@ export function createLogicEditor(options) {
     }
     function closeEditor() {
         open = false;
-        perfPanel.setEditorOpen(false);
         document.documentElement.classList.remove("logicEditorScrollLock");
         modal.classList.add("hidden");
         pendingWire = null;
@@ -1792,7 +1786,6 @@ export function createLogicEditor(options) {
         window.removeEventListener("beforeunload", onBeforeUnload);
         document.removeEventListener("click", onDocumentClick);
         document.removeEventListener("fullscreenchange", onFullscreenChange);
-        perfPanel.destroy();
         winMgr.destroy();
         adapter.releaseAll();
         modal.remove();
@@ -8425,10 +8418,6 @@ export function createLogicEditor(options) {
         if (modifier && code === "KeyC" && !editingText) {
             event.preventDefault();
             copySelection();
-        }
-        else if (event.key === "F9") {
-            event.preventDefault();
-            perfPanel.toggle();
         }
         else if (modifier && code === "KeyV" && !editingText) {
             event.preventDefault();
